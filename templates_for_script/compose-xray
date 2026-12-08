@@ -1,0 +1,25 @@
+services:
+  angie:
+    image: docker.angie.software/angie:minimal
+    container_name: angie
+    restart: always
+    network_mode: host
+    volumes:
+      - angie-data:/var/lib/angie
+      - ./angie/http.d:/etc/angie/http.d
+      - ./index.html:/var/www/html/index.html
+  xray:
+    image: ghcr.io/xtls/xray-core:latest
+    container_name: xray
+    restart: always
+    network_mode: host
+    user: root
+    volumes:
+      - ./xray:/etc/xray
+    command: ["-confdir", "/etc/xray"]
+
+volumes:
+  angie-data:
+    driver: local
+    external: false
+    name: angie-data
