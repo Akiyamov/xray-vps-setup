@@ -544,7 +544,7 @@ issue_ip_cert() {
     --cert-file /opt/xray-vps-setup/ssl/cert.crt \
     --key-file /opt/xray-vps-setup/ssl/key.key \
     --fullchain-file /opt/xray-vps-setup/ssl/fullchain.crt \
-    --reloadcmd "docker exec angie angie -s reload"
+    --reloadcmd "docker exec angie angie -s reload >/dev/null 2>&1 || true"
   local acme_conf="/root/.acme.sh/${VLESS_DOMAIN}_ecc/${VLESS_DOMAIN}.conf"
   if [[ -f "$acme_conf" ]]; then
     sed -i "s|^Le_Webroot=.*|Le_Webroot='/opt/xray-vps-setup/acme-webroot'|" "$acme_conf"
