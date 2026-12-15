@@ -1,0 +1,151 @@
+services:
+  angie:
+    image: docker.angie.software/angie:minimal
+    container_name: angie
+    restart: always
+    network_mode: host
+    volumes:
+      - angie-data:/var/lib/angie
+      - ./angie.conf:/etc/angie/angie.conf:ro
+      - ./site:/usr/share/angie/html:ro
+{% if setup_variant == "remnawave" %}
+
+  remnawave:
+    image: remnawave/backend:3
+    container_name: remnawave
+    hostname: remnawave
+    restart: always
+    env_file:
+      - ./.env
+    networks:
+      - remnawave-network
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - valkey-socket:/var/run/valkey
+    ports:
+      - "127.0.0.1:3000:${APP_PORT:-3000}"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:${METRICS_PORT:-3001}/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    depends_on:
+      remnawave-db:
+        condition: service_healthy
+      remnawave-redis:
+        condition: service_healthy
+
+  remnawave-db:
+    image: postgres:18.4
+    container_name: remnawave-db
+    hostname: remnawave-db
+    restart: always
+    shm_size: 512mb
+    env_file:
+      - ./.env
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB}
+      - TZ=UTC
+    networks:
+      - remnawave-network
+    volumes:
+      - remnawave-db-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 3s
+      timeout: 10s
+      retries: 5
+
+  remnawave-redis:
+    image: valkey/valkey:9-alpine
+    container_name: remnawave-redis
+    hostname: remnawave-redis
+    restart: always
+    networks:
+      - remnawave-network
+    volumes:
+      - valkey-socket:/var/run/valkey
+    command: >
+      valkey-server
+      --save ""
+      --appendonly no
+      --maxmemory-policy noeviction
+      --loglevel warning
+      --unixsocket /var/run/valkey/valkey.sock
+      --unixsocketperm 777
+      --port 0
+    healthcheck:
+      test: ["CMD", "valkey-cli", "-s", "/var/run/valkey/valkey.sock", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 5
+
+  remnanode:
+    image: remnawave/node:latest
+    container_name: remnanode
+    hostname: remnanode
+    restart: always
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    env_file:
+      - ./.env
+    environment:
+      - NODE_PORT=2222
+      - SECRET_KEY=${NODE_SECRET_KEY}
+
+  remnawave-subscription-page:
+    image: remnawave/subscription-page:latest
+    container_name: remnawave-subscription-page
+    hostname: remnawave-subscription-page
+    restart: always
+    env_file:
+      - ./subpage.env
+    networks:
+      - remnawave-network
+    ports:
+      - "127.0.0.1:3010:3010"
+    volumes:
+      - ./orion/index.html:/opt/app/frontend/index.html:ro
+    depends_on:
+      remnawave:
+        condition: service_healthy
+
+networks:
+  remnawave-network:
+    name: remnawave-network
+    driver: bridge
+{% else %}
+
+  xray:
+    image: ghcr.io/xtls/xray-core:latest
+    container_name: xray
+    restart: always
+    network_mode: host
+    user: root
+    volumes:
+      - ./xray:/etc/xray
+    entrypoint: ["xray", "-config", "/etc/xray/config.json"]
+{% endif %}
+
+volumes:
+  angie-data:
+    driver: local
+    external: false
+    name: angie-data
+{% if setup_variant == "remnawave" %}
+  remnawave-db-data:
+    name: remnawave-db-data
+    driver: local
+  valkey-socket:
+    name: valkey-socket
+    driver: local
+{% endif %}

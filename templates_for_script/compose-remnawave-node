@@ -1,0 +1,34 @@
+services:
+  angie:
+    image: docker.angie.software/angie:minimal
+    container_name: angie
+    restart: always
+    network_mode: host
+    volumes:
+      - angie-data:/var/lib/angie
+      - ./angie.conf:/etc/angie/angie.conf:ro
+      - ./site:/usr/share/angie/html:ro
+
+  remnanode:
+    image: remnawave/node:latest
+    container_name: remnanode
+    hostname: remnanode
+    restart: always
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    env_file:
+      - ./.env
+    environment:
+      - NODE_PORT=2222
+      - SECRET_KEY=${NODE_SECRET_KEY}
+
+volumes:
+  angie-data:
+    driver: local
+    external: false
+    name: angie-data

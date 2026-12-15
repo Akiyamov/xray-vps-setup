@@ -1,0 +1,42 @@
+---
+- name: Print clipboard string
+  debug:
+    msg: "vless://{{ xray_uuid.stdout }}@{{ vless_domain }}:443?type=xhttp&security=tls&path={{ vless_xhttp_path }}&extra=%7B%22xmux%22%3A%7B%22maxConnections%22%3A4%7D%7D#admin"
+
+- name: XRay outbound config
+  debug:
+    msg: |
+      {
+        "tag": "default",
+        "protocol": "vless",
+        "settings": {
+          "vnext": [
+            {
+              "address": "{{ vless_domain }}",
+              "port": 443,
+              "users": [
+                {
+                  "id": "{{ xray_uuid.stdout }}",
+                  "encryption": "none"
+                }
+              ]
+            }
+          ]
+        },
+        "streamSettings": {
+          "network": "xhttp",
+          "security": "tls",
+          "tlsSettings": {
+            "serverName": "{{ vless_domain }}",
+            "fingerprint": "chrome"
+          },
+          "xhttpSettings": {
+            "path": "{{ vless_xhttp_path }}",
+            "extra": {
+              "xmux": {
+                "maxConnections": 4
+              }
+            }
+          }
+        }
+      }

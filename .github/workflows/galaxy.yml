@@ -1,0 +1,42 @@
+name: Publish to Ansible Galaxy
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "ansible/**"
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  galaxy-import:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Split ansible/ to galaxy branch
+        run: |
+          git subtree split --prefix=ansible -b galaxy
+          git push -f origin galaxy
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Ansible
+        run: pip install ansible-core
+
+      - name: Import role to Ansible Galaxy
+        env:
+          GALAXY_API_KEY: ${{ secrets.GALAXY_API_KEY }}
+        run: |
+          ansible-galaxy role import --api-key "$GALAXY_API_KEY" --branch galaxy "${GITHUB_REPOSITORY_OWNER}" "${GITHUB_REPOSITORY#*/}"

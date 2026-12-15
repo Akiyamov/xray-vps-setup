@@ -1,0 +1,50 @@
+---
+- name: Generate remnawave secrets
+  set_fact:
+    REMNAWAVE_DB_PASS: "{{ lookup('password', '/dev/null length=24 chars=ascii_letters,digits') }}"
+    REMNAWAVE_APP_SECRET: "{{ lookup('password', '/dev/null length=64 chars=hexdigits') | lower }}"
+    REMNAWAVE_WEBHOOK_SECRET: "{{ lookup('password', '/dev/null length=64 chars=ascii_letters,digits') }}"
+    REMNAWAVE_ADMIN_PASS: "{{ lookup('password', '/dev/null length=24 chars=ascii_letters,digits') }}Aa1"
+    REMNAWAVE_METRICS_PASS: "{{ lookup('password', '/dev/null length=20 chars=ascii_letters,digits') }}"
+  no_log: true
+
+- name: Create remnawave directories
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - /opt/xray-vps-setup
+    - /opt/xray-vps-setup/remnawave
+    - /opt/xray-vps-setup/site
+    - /opt/xray-vps-setup/orion
+
+- name: Download Orion subscription page template
+  ansible.builtin.get_url:
+    url: "https://raw.githubusercontent.com/legiz-ru/Orion/main/index.html"
+    dest: "/opt/xray-vps-setup/orion/index.html"
+    mode: "0644"
+
+- name: Copy remnawave config files
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "{{ item.mode | default('0644') }}"
+  no_log: true
+  loop:
+    - { src: "angie.conf.j2", dest: "/opt/xray-vps-setup/angie.conf" }
+    - { src: "remnawave.env.j2", dest: "/opt/xray-vps-setup/.env", mode: "0600" }
+    - { src: "subpage.env.j2", dest: "/opt/xray-vps-setup/subpage.env", mode: "0600" }
+    - { src: "docker_compose.yml.j2", dest: "/opt/xray-vps-setup/docker-compose.yml" }
+
+- name: Copy remnawave bootstrap and site generator scripts
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "/opt/xray-vps-setup/{{ item }}"
+    mode: "0755"
+  loop:
+    - remnawave-bootstrap.py
+    - generate-site.py
+
+- name: Generate unique camouflage site
+  command: python3 /opt/xray-vps-setup/generate-site.py /opt/xray-vps-setup/site

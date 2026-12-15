@@ -9,22 +9,26 @@
         "users": [
           {
             "id": "$XRAY_UUID",
-            "encryption": "none",
-            "flow": "xtls-rprx-vision"
+            "encryption": "none"
           }
         ]
       }
     ]
   },
   "streamSettings": {
-    "network": "tcp",
-    "security": "reality",
-    "realitySettings": {
+    "network": "xhttp",
+    "security": "tls",
+    "tlsSettings": {
       "serverName": "$VLESS_DOMAIN",
-      "fingerprint": "chrome",
-      "publicKey": "$XRAY_PBK",
-      "shortId": "$XRAY_SID",
-      "spiderX": ""
+      "fingerprint": "chrome"
+    },
+    "xhttpSettings": {
+      "path": "$VLESS_XHTTP_PATH",
+      "extra": {
+        "xmux": {
+          "maxConnections": 4
+        }
+      }
     }
   }
 }
