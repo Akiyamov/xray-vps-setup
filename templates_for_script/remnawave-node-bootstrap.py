@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Register a standalone RemnaNode with an existing Remnawave panel via local Xray HTTP proxy."""
 
+import ipaddress
 import json
 import os
 import re
@@ -204,6 +205,12 @@ def main():
         if status not in (200, 201):
             raise RuntimeError(f"Failed to create node ({status}): {node}")
 
+    try:
+        ipaddress.ip_address(VLESS_DOMAIN)
+        host_sni = ""
+    except ValueError:
+        host_sni = VLESS_DOMAIN
+
     status, hosts = api("GET", "/api/hosts")
     if status == 200 and not any(h.get("address") == VLESS_DOMAIN for h in hosts["response"]):
         api(
@@ -214,7 +221,7 @@ def main():
                 "remark": NODE_NAME,
                 "address": VLESS_DOMAIN,
                 "port": 443,
-                "sni": VLESS_DOMAIN,
+                "sni": host_sni,
                 "path": VLESS_XHTTP_PATH,
                 "securityLayer": "TLS",
                 "xhttpExtraParams": {"xmux": {"maxConnections": 4}},

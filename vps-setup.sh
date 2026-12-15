@@ -73,43 +73,58 @@ if [[ "${NON_INTERACTIVE:-0}" != "1" ]]; then
     export INSTALL_MODE="xray"
   fi
 
-  input_domain=$(gum input --placeholder "example.com" --prompt "Domain: ")
-  while [[ -z "$input_domain" ]]; do
-    gum style --foreground 196 "Domain cannot be empty."
-    input_domain=$(gum input --placeholder "example.com" --prompt "Domain: ")
-  done
+  input_domain=$(gum input --placeholder "example.com (leave empty to use server IP)" --prompt "Domain: ")
 else
   export INSTALL_MODE="${INSTALL_MODE:-remnawave}"
-  input_domain="${INPUT_DOMAIN:?INPUT_DOMAIN is required in NON_INTERACTIVE=1 mode}"
+  input_domain="${INPUT_DOMAIN:-}"
 fi
 
-export VLESS_DOMAIN=$(echo "$input_domain" | idn)
+USE_IP_CERT=0
+if [[ -z "$input_domain" ]]; then
+  input_domain=$(curl -fsSL https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')
+  USE_IP_CERT=1
+elif python3 -c 'import ipaddress,sys; ipaddress.ip_address(sys.argv[1])' "$input_domain" 2>/dev/null; then
+  USE_IP_CERT=1
+fi
+export USE_IP_CERT
 
-SERVER_IPS=($(hostname -I))
-RESOLVED_IP=$(dig +short "$VLESS_DOMAIN" | tail -n1)
-
-if [ -z "$RESOLVED_IP" ]; then
-  gum style --foreground 214 "Warning: Domain $VLESS_DOMAIN has no DNS record."
-  if [[ "${NON_INTERACTIVE:-0}" != "1" ]] && ! gum confirm "Continue without DNS verification? (You will need to restart angie/xray after adding DNS)"; then
-    echo "Come back later"
-    exit 1
+if [[ "$USE_IP_CERT" == "1" ]]; then
+  export VLESS_DOMAIN="$input_domain"
+  gum style --foreground 42 "✓ IP certificate mode (Let's Encrypt shortlived): $VLESS_DOMAIN"
+  ACME_EMAIL="${ACME_EMAIL:-}"
+  if [[ "${NON_INTERACTIVE:-0}" != "1" ]]; then
+    ACME_EMAIL=$(gum input --placeholder "optional@email.com (leave empty to skip)" --prompt "ACME email for IP cert: ")
   fi
+  export ACME_EMAIL
 else
-  MATCH_FOUND=false
-  for server_ip in "${SERVER_IPS[@]}"; do
-    if [ "$RESOLVED_IP" == "$server_ip" ]; then
-      MATCH_FOUND=true
-      break
-    fi
-  done
+  export VLESS_DOMAIN=$(echo "$input_domain" | idn)
 
-  if [ "$MATCH_FOUND" = true ]; then
-    gum style --foreground 42 "✓ DNS record points to this server ($RESOLVED_IP)"
-  else
-    gum style --foreground 214 "Warning: DNS points to $RESOLVED_IP, server IPs: ${SERVER_IPS[*]}"
-    if [[ "${NON_INTERACTIVE:-0}" != "1" ]] && ! gum confirm "Continue anyway?"; then
+  SERVER_IPS=($(hostname -I))
+  RESOLVED_IP=$(dig +short "$VLESS_DOMAIN" | tail -n1)
+
+  if [ -z "$RESOLVED_IP" ]; then
+    gum style --foreground 214 "Warning: Domain $VLESS_DOMAIN has no DNS record."
+    if [[ "${NON_INTERACTIVE:-0}" != "1" ]] && ! gum confirm "Continue without DNS verification? (You will need to restart angie/xray after adding DNS)"; then
       echo "Come back later"
       exit 1
+    fi
+  else
+    MATCH_FOUND=false
+    for server_ip in "${SERVER_IPS[@]}"; do
+      if [ "$RESOLVED_IP" == "$server_ip" ]; then
+        MATCH_FOUND=true
+        break
+      fi
+    done
+
+    if [ "$MATCH_FOUND" = true ]; then
+      gum style --foreground 42 "✓ DNS record points to this server ($RESOLVED_IP)"
+    else
+      gum style --foreground 214 "Warning: DNS points to $RESOLVED_IP, server IPs: ${SERVER_IPS[*]}"
+      if [[ "${NON_INTERACTIVE:-0}" != "1" ]] && ! gum confirm "Continue anyway?"; then
+        echo "Come back later"
+        exit 1
+      fi
     fi
   fi
 fi
@@ -121,7 +136,7 @@ if [[ "$INSTALL_MODE" == "remnawave-node" ]]; then
     fi
     export NODE_JOIN_TOKEN
     if PARSED_JOIN=$(python3 -c '
-import base64, json, os, shlex, socket, urllib.parse
+import base64, ipaddress, json, os, shlex, socket, urllib.parse
 clean_b64 = "".join(os.environ.get("NODE_JOIN_TOKEN", "").split())
 if not clean_b64:
     raise ValueError("empty token")
@@ -136,6 +151,11 @@ port = str(u.port or 443)
 uuid = u.username or ""
 path = (qs.get("path") or ["/"])[0]
 ip = socket.gethostbyname(host)
+try:
+    ipaddress.ip_address(host)
+    panel_sni = ""
+except ValueError:
+    panel_sni = host
 print(f"export PANEL_VLESS_URI={shlex.quote(vless_uri)}")
 print(f"export PANEL_API_TOKEN={shlex.quote(api_token)}")
 print(f"export PANEL_SERVER_HOST={shlex.quote(host)}")
@@ -143,6 +163,7 @@ print(f"export PANEL_SERVER_PORT={shlex.quote(port)}")
 print(f"export PANEL_VLESS_UUID={shlex.quote(uuid)}")
 print(f"export PANEL_XHTTP_PATH={shlex.quote(path)}")
 print(f"export PANEL_IP={shlex.quote(ip)}")
+print(f"export PANEL_SNI={shlex.quote(panel_sni)}")
 '); then
       eval "$PARSED_JOIN"
       break
@@ -252,7 +273,7 @@ export VLESS_XHTTP_UPSTREAM="127.0.0.1:4111"
 export SUB_PATH="$(openssl rand -hex 8)"
 
 setup_files() {
-  mkdir -p /opt/xray-vps-setup/site
+  mkdir -p /opt/xray-vps-setup/site /opt/xray-vps-setup/ssl /opt/xray-vps-setup/acme-webroot
   cd /opt/xray-vps-setup
 
   wget -qO ./generate-site.py "$RAW_BASE/templates_for_script/generate-site.py"
@@ -287,7 +308,7 @@ setup_files() {
     wget -qO ./.env "$RAW_BASE/templates_for_script/remnawave-node-env"
     chmod 600 ./.env
     wget -qO- "$RAW_BASE/templates_for_script/angie" | envsubst '$VLESS_DOMAIN $VLESS_XHTTP_PATH $VLESS_XHTTP_UPSTREAM' > ./angie.conf
-    wget -qO- "$RAW_BASE/templates_for_script/xray-client.json" | envsubst '$PANEL_SERVER_HOST $PANEL_SERVER_PORT $PANEL_VLESS_UUID $PANEL_XHTTP_PATH' > ./xray-client.json
+    wget -qO- "$RAW_BASE/templates_for_script/xray-client.json" | envsubst '$PANEL_SERVER_HOST $PANEL_SERVER_PORT $PANEL_VLESS_UUID $PANEL_XHTTP_PATH $PANEL_SNI' > ./xray-client.json
     chmod 600 ./xray-client.json
     wget -qO ./remnawave-node-bootstrap.py "$RAW_BASE/templates_for_script/remnawave-node-bootstrap.py"
     chmod +x ./remnawave-node-bootstrap.py
@@ -298,6 +319,38 @@ setup_files() {
     wget -qO- "$RAW_BASE/templates_for_script/xray" | envsubst '$XRAY_UUID $VLESS_XHTTP_PATH' > ./xray/config.json
     chmod 600 ./xray/config.json
     wget -qO- "$RAW_BASE/templates_for_script/angie" | envsubst '$VLESS_DOMAIN $VLESS_XHTTP_PATH $VLESS_XHTTP_UPSTREAM' > ./angie.conf
+  fi
+
+  if [[ "$USE_IP_CERT" == "1" ]]; then
+    python3 - <<'PYEOF'
+import re
+with open("/opt/xray-vps-setup/angie.conf", "r", encoding="utf-8") as f:
+    cfg = f.read()
+cfg = re.sub(r"^\s*acme_client\s+vless\s+[^\n]+\n", "", cfg, flags=re.MULTILINE)
+cfg = re.sub(
+    r"\s*server\s*\{\s*listen\s+443\s+ssl\s+default_server;.*?ssl_reject_handshake\s+on;.*?\}",
+    "",
+    cfg,
+    flags=re.DOTALL,
+)
+cfg = re.sub(
+    r"(listen\s+443\s+ssl)(?!\s+default_server);",
+    r"\1 default_server;",
+    cfg,
+)
+cfg = re.sub(
+    r"(listen\s+\[::\]:443\s+ssl)(?!\s+default_server);",
+    r"\1 default_server;",
+    cfg,
+)
+cfg = re.sub(
+    r"acme\s+vless;\s*ssl_certificate\s+\$acme_cert_vless;\s*ssl_certificate_key\s+\$acme_cert_key_vless;",
+    "ssl_certificate /ssl/fullchain.crt;\n        ssl_certificate_key /ssl/key.key;",
+    cfg,
+)
+with open("/opt/xray-vps-setup/angie.conf", "w", encoding="utf-8") as f:
+    f.write(cfg)
+PYEOF
   fi
 }
 
@@ -463,6 +516,45 @@ if [[ "$INSTALL_MODE" == "remnawave-node" ]]; then
 
   cleanup_tmp_xray
   trap - EXIT
+fi
+
+issue_ip_cert() {
+  apt-get install -y -qq socat
+  export HOME=/root
+  if [[ ! -f /root/.acme.sh/acme.sh ]]; then
+    if [[ -n "${ACME_EMAIL:-}" ]]; then
+      curl -fsSL https://get.acme.sh | sh -s email="$ACME_EMAIL"
+    else
+      curl -fsSL https://get.acme.sh | sh
+    fi
+  fi
+  if [[ -z "${ACME_EMAIL:-}" ]]; then
+    sed -i '/^ACCOUNT_EMAIL=/d' /root/.acme.sh/account.conf 2>/dev/null || true
+  fi
+  /root/.acme.sh/acme.sh --issue \
+    -d "$VLESS_DOMAIN" \
+    --standalone \
+    --server letsencrypt \
+    --certificate-profile shortlived \
+    --keylength ec-384 \
+    --days 3
+  /root/.acme.sh/acme.sh --install-cert \
+    -d "$VLESS_DOMAIN" \
+    --ecc \
+    --cert-file /opt/xray-vps-setup/ssl/cert.crt \
+    --key-file /opt/xray-vps-setup/ssl/key.key \
+    --fullchain-file /opt/xray-vps-setup/ssl/fullchain.crt \
+    --reloadcmd "docker exec angie angie -s reload"
+  local acme_conf="/root/.acme.sh/${VLESS_DOMAIN}_ecc/${VLESS_DOMAIN}.conf"
+  if [[ -f "$acme_conf" ]]; then
+    sed -i "s|^Le_Webroot=.*|Le_Webroot='/opt/xray-vps-setup/acme-webroot'|" "$acme_conf"
+  fi
+}
+
+if [[ "$USE_IP_CERT" == "1" ]]; then
+  export -f issue_ip_cert
+  gum spin --show-error --spinner dot --title "Issuing Let's Encrypt shortlived IP certificate..." -- \
+    bash -c "issue_ip_cert"
 fi
 
 gum spin --show-error --spinner dot --title "Starting Docker containers..." -- \

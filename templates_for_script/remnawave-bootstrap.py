@@ -2,6 +2,7 @@
 """Bootstrap Remnawave panel, local node, Xray VLESS XHTTP profile, and admin-only panel routing."""
 
 import base64
+import ipaddress
 import json
 import os
 import sys
@@ -226,6 +227,12 @@ def main():
         if status not in (200, 201):
             raise RuntimeError(f"Failed to create local node ({status}): {node}")
 
+    try:
+        ipaddress.ip_address(VLESS_DOMAIN)
+        host_sni = ""
+    except ValueError:
+        host_sni = VLESS_DOMAIN
+
     status, hosts = api("GET", "/api/hosts", token=jwt)
     if status == 200 and not hosts["response"]:
         api(
@@ -236,7 +243,7 @@ def main():
                 "remark": "node-1",
                 "address": VLESS_DOMAIN,
                 "port": 443,
-                "sni": VLESS_DOMAIN,
+                "sni": host_sni,
                 "path": VLESS_XHTTP_PATH,
                 "securityLayer": "TLS",
                 "xhttpExtraParams": {"xmux": {"maxConnections": 4}},

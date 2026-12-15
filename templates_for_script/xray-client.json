@@ -30,7 +30,7 @@
         "network": "xhttp",
         "security": "tls",
         "tlsSettings": {
-          "serverName": "$PANEL_SERVER_HOST",
+          "serverName": "$PANEL_SNI",
           "fingerprint": "chrome"
         },
         "xhttpSettings": {
