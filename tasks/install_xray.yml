@@ -1,0 +1,35 @@
+---
+- name: Generate default user UUID
+  shell:
+    cmd: docker run --rm ghcr.io/xtls/xray-core uuid
+  register: xray_uuid
+  no_log: true
+
+- name: Create xray directories
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - /opt/xray-vps-setup
+    - /opt/xray-vps-setup/xray
+
+- name: Copy xray config files
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "{{ item.mode | default('0644') }}"
+  no_log: true
+  loop:
+    - { src: "angie.conf.j2", dest: "/opt/xray-vps-setup/angie.conf" }
+    - { src: "xray.json.j2", dest: "/opt/xray-vps-setup/xray/config.json", mode: "0600" }
+    - { src: "docker_compose.yml.j2", dest: "/opt/xray-vps-setup/docker-compose.yml" }
+
+- name: Copy site generator script
+  ansible.builtin.copy:
+    src: "generate-site.py"
+    dest: "/opt/xray-vps-setup/generate-site.py"
+    mode: "0755"
+
+- name: Generate unique camouflage site
+  command: python3 /opt/xray-vps-setup/generate-site.py /opt/xray-vps-setup/site

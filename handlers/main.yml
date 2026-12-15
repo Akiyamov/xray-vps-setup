@@ -1,0 +1,7 @@
+---
+# handlers file for vps-setup
+- name: Restart ssh
+  service:
+    name: ssh
+    state: restarted
+    daemon_reload: true

@@ -1,0 +1,43 @@
+---
+- name: Install wireguard-tools
+  apt:
+    name: wireguard-tools
+    state: present
+    update_cache: yes
+
+- name: Download wgcf
+  get_url:
+    url: "https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_linux_{{ 'arm64' if ansible_architecture == 'aarch64' else 'amd64' }}"
+    dest: /usr/local/bin/wgcf
+    mode: "0755"
+
+- name: Register and generate wgcf profile
+  shell: |
+    mkdir -p /etc/wireguard
+    cd /etc/wireguard
+    if [ ! -f wgcf-account.toml ]; then
+      wgcf register --accept-tos
+    fi
+    wgcf generate
+    python3 - <<'PYEOF'
+    with open("/etc/wireguard/wgcf-profile.conf") as f:
+        lines = [l for l in f if not l.startswith("DNS =")]
+    out = []
+    for l in lines:
+        out.append(l)
+        if l.strip() == "[Interface]":
+            out.append("Table = 51820\n")
+            out.append("PostUp = ip rule add oif %i lookup 51820; ip -6 rule add oif %i lookup 51820 || true\n")
+            out.append("PostDown = ip rule del oif %i lookup 51820 || true; ip -6 rule del oif %i lookup 51820 || true\n")
+    with open("/etc/wireguard/wg0.conf", "w") as f:
+        f.writelines(out)
+    PYEOF
+    chmod 600 /etc/wireguard/wg0.conf
+  args:
+    creates: /etc/wireguard/wg0.conf
+
+- name: Enable and start wg-quick@wg0
+  systemd:
+    name: wg-quick@wg0
+    enabled: yes
+    state: started

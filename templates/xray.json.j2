@@ -1,0 +1,82 @@
+{
+  "log": {
+    "loglevel": "info"
+  },
+  "inbounds": [
+    {
+      "tag": "VLESS XHTTP",
+      "port": 4111,
+      "listen": "127.0.0.1",
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "{{ xray_uuid.stdout }}",
+            "email": "admin"
+          }
+        ],
+        "decryption": "none"
+      },
+      "sniffing": {
+        "enabled": true,
+        "routeOnly": true,
+        "destOverride": [
+          "http",
+          "tls"
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": {
+          "path": "{{ vless_xhttp_path }}"
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "DIRECT",
+      "protocol": "freedom"
+    },
+    {
+      "tag": "BLOCK",
+      "protocol": "blackhole"
+    }{% if setup_warp | default(false) | bool %},
+    {
+      "tag": "native-warp",
+      "protocol": "freedom",
+      "streamSettings": {
+        "sockopt": {
+          "interface": "wg0"
+        }
+      }
+    }
+{% endif %}
+  ],
+  "routing": {
+    "domainStrategy": "IPIfNonMatch",
+    "rules": [
+      {
+        "protocol": ["bittorrent"],
+        "outboundTag": "BLOCK"
+      },
+      {
+        "ip": ["geoip:private"],
+        "outboundTag": "BLOCK"
+      }{% if setup_warp | default(false) | bool %},
+      {
+        "domain": [
+          "geosite:category-ru",
+          "regexp:.*\\.xn--$",
+          "regexp:.*\\.ru$",
+          "regexp:.*\\.su$",
+          "geosite:category-ip-geo-detect",
+          "geosite:tiktok",
+          "geosite:wikidot"
+        ],
+        "outboundTag": "native-warp"
+      }
+{% endif %}
+    ]
+  }
+}
