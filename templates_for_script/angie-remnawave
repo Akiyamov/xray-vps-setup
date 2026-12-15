@@ -29,7 +29,12 @@ http {
     server {
         listen 80;
         listen [::]:80;
-        return 301 https://$VLESS_DOMAIN$request_uri;
+        location /.well-known/acme-challenge/ {
+            root /usr/share/angie/acme;
+        }
+        location / {
+            return 301 https://$VLESS_DOMAIN$request_uri;
+        }
     }
 
     server {

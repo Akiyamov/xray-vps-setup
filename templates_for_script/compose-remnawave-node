@@ -8,6 +8,8 @@ services:
       - angie-data:/var/lib/angie
       - ./angie.conf:/etc/angie/angie.conf:ro
       - ./site:/usr/share/angie/html:ro
+      - ./ssl:/ssl:ro
+      - ./acme-webroot:/usr/share/angie/acme:ro
 
   remnanode:
     image: remnawave/node:latest
