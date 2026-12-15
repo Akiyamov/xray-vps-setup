@@ -21,7 +21,7 @@ VLESS XHTTP со своим доменом, Angie и Remnawave. А что еще
 - WARP через нативный **wgcf** (`wg0`) для ру-сайтов.
 
 ```bash
-bash <(wget -qO- https://raw.githubusercontent.com/Akiyamov/xray-vps-setup/refs/heads/feat/remnawave/vps-setup.sh)
+bash <(wget -qO- https://raw.githubusercontent.com/Akiyamov/xray-vps-setup/refs/heads/main/vps-setup.sh)
 ```
 
 ## Плейбук

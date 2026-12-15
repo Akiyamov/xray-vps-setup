@@ -85,7 +85,7 @@ export VLESS_XHTTP_UPSTREAM="127.0.0.1:4111"
 ### Сайт-заглушка
 Сгенерируем уникальный статический сайт (чтобы не светиться одинаковым хешем в сканерах):
 ```bash
-wget -qO /opt/xray-vps-setup/generate-site.py https://raw.githubusercontent.com/Akiyamov/xray-vps-setup/refs/heads/feat/remnawave/templates_for_script/generate-site.py
+wget -qO /opt/xray-vps-setup/generate-site.py https://raw.githubusercontent.com/Akiyamov/xray-vps-setup/refs/heads/main/templates_for_script/generate-site.py
 python3 /opt/xray-vps-setup/generate-site.py /opt/xray-vps-setup/site
 ```
 
@@ -122,7 +122,7 @@ volumes:
 ### Конфигурация Angie
 Angie слушает 80/443, сам получает ACME-сертификат, проксирует XHTTP на локальный Xray (`127.0.0.1:4111`), а всё остальное отдает из `/usr/share/angie/html`:
 ```bash
-wget -qO- https://raw.githubusercontent.com/Akiyamov/xray-vps-setup/refs/heads/feat/remnawave/templates_for_script/angie \
+wget -qO- https://raw.githubusercontent.com/Akiyamov/xray-vps-setup/refs/heads/main/templates_for_script/angie \
   | envsubst '$VLESS_DOMAIN $VLESS_XHTTP_PATH $VLESS_XHTTP_UPSTREAM' > /opt/xray-vps-setup/angie.conf
 ```
 

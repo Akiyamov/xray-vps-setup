@@ -2,7 +2,7 @@
 
 set -e
 
-export GIT_BRANCH="feat/remnawave"
+export GIT_BRANCH="main"
 export GIT_REPO="Akiyamov/xray-vps-setup"
 export RAW_BASE="https://raw.githubusercontent.com/$GIT_REPO/refs/heads/$GIT_BRANCH"
 
