@@ -2,47 +2,95 @@
 
 set -e
 
-export GIT_BRANCH="main"
+export GIT_BRANCH="feat/remnawave"
 export GIT_REPO="Akiyamov/xray-vps-setup"
+export RAW_BASE="https://raw.githubusercontent.com/$GIT_REPO/refs/heads/$GIT_BRANCH"
 
-# Check if script started as root
-if [ "$EUID" -ne 0 ]
-  then echo "Please run as root"
-  exit
+if [ "$EUID" -ne 0 ]; then
+  echo "Please run as root"
+  exit 1
 fi
 
-# Install idn 
-apt-get update
-apt-get install idn sudo dnsutils wamerican -y 
+export DEBIAN_FRONTEND=noninteractive
 
-# Select install mode
-echo "What do you want to install?"
-echo "  1) xray (standalone)"
-echo "  2) marzban (panel)"
-echo "  3) marzban-node (node for existing panel)"
-read -ep "Enter choice [1/2/3]: "$'\n' install_choice
+# Ensure interactive runs stay alive inside tmux if SSH disconnects
+if [[ -z "${TMUX:-}" && "${NON_INTERACTIVE:-0}" != "1" && "${SKIP_TMUX:-0}" != "1" ]]; then
+  if ! command -v tmux >/dev/null 2>&1; then
+    apt-get update -qq && apt-get install -y -qq tmux
+  fi
+  if [[ -f "$0" && "$0" != /dev/fd/* ]]; then
+    SCRIPT_COPY="$(readlink -f "$0")"
+  else
+    SCRIPT_COPY="/tmp/xray-vps-setup.sh"
+    wget -qO "$SCRIPT_COPY" "$RAW_BASE/vps-setup.sh" \
+      || curl -fsSL "$RAW_BASE/vps-setup.sh" -o "$SCRIPT_COPY"
+    chmod +x "$SCRIPT_COPY"
+  fi
+  tmux kill-session -t xray-setup 2>/dev/null || true
+  echo "Launching inside tmux session 'xray-setup' (reconnect with: tmux attach -t xray-setup)..."
+  exec tmux new-session -s xray-setup "bash '$SCRIPT_COPY'; exec bash"
+fi
 
-export INSTALL_MODE="xray"
-case "$install_choice" in
-  2) export INSTALL_MODE="marzban" ;;
-  3) export INSTALL_MODE="node" ;;
-esac
+# Install base dependencies
+apt-get update -qq
+apt-get install -y -qq idn sudo dnsutils wamerican openssl python3 curl wget gpg gettext-base
 
-# Read domain input
-read -ep "Enter your domain:"$'\n' input_domain
+# Install gum for interactive TUI
+install_gum() {
+  mkdir -p /etc/apt/keyrings
+  curl -fsSL https://repo.charm.sh/apt/gpg.key | gpg --yes --dearmor -o /etc/apt/keyrings/charm.gpg
+  echo "deb [signed-by=/etc/apt/keyrings/charm.gpg] https://repo.charm.sh/apt/ * *" > /etc/apt/sources.list.d/charm.list
+  apt-get update -qq
+  apt-get install -y -qq gum
+}
 
-export VLESS_DOMAIN=$(echo $input_domain | idn)
+if ! command -v gum >/dev/null 2>&1; then
+  echo "Installing gum..."
+  install_gum
+fi
+
+if [[ "${NON_INTERACTIVE:-0}" != "1" ]]; then
+  clear
+  gum style \
+    --border rounded \
+    --border-foreground 212 \
+    --padding "1 2" \
+    --margin "1 0" \
+    "xray-vps-setup" \
+    "VLESS XHTTP + Angie + Remnawave (+ Orion)"
+
+  MODE_CHOICE=$(gum choose \
+    --header "What do you want to install?" \
+    "remnawave (panel + node on same server)" \
+    "remnawave-node (node for existing panel)" \
+    "xray (standalone)")
+
+  if [[ "$MODE_CHOICE" == remnawave-node* ]]; then
+    export INSTALL_MODE="remnawave-node"
+  elif [[ "$MODE_CHOICE" == remnawave* ]]; then
+    export INSTALL_MODE="remnawave"
+  else
+    export INSTALL_MODE="xray"
+  fi
+
+  input_domain=$(gum input --placeholder "example.com" --prompt "Domain: ")
+  while [[ -z "$input_domain" ]]; do
+    gum style --foreground 196 "Domain cannot be empty."
+    input_domain=$(gum input --placeholder "example.com" --prompt "Domain: ")
+  done
+else
+  export INSTALL_MODE="${INSTALL_MODE:-remnawave}"
+  input_domain="${INPUT_DOMAIN:?INPUT_DOMAIN is required in NON_INTERACTIVE=1 mode}"
+fi
+
+export VLESS_DOMAIN=$(echo "$input_domain" | idn)
 
 SERVER_IPS=($(hostname -I))
-
-RESOLVED_IP=$(dig +short $VLESS_DOMAIN | tail -n1)
+RESOLVED_IP=$(dig +short "$VLESS_DOMAIN" | tail -n1)
 
 if [ -z "$RESOLVED_IP" ]; then
-  echo "Warning: Domain has no DNS record"
-  read -ep "Are you sure? That domain has no DNS record. If you didn't add that you will have to restart xray and angie by yourself [y/N]"$'\n' prompt_response
-  if [[ "$prompt_response" =~ ^([yY])$ ]]; then
-    echo "Ok, proceeding without DNS verification"
-  else 
+  gum style --foreground 214 "Warning: Domain $VLESS_DOMAIN has no DNS record."
+  if [[ "${NON_INTERACTIVE:-0}" != "1" ]] && ! gum confirm "Continue without DNS verification? (You will need to restart angie/xray after adding DNS)"; then
     echo "Come back later"
     exit 1
   fi
@@ -54,498 +102,446 @@ else
       break
     fi
   done
-  
+
   if [ "$MATCH_FOUND" = true ]; then
-    echo "✓ DNS record points to this server ($RESOLVED_IP)"
+    gum style --foreground 42 "✓ DNS record points to this server ($RESOLVED_IP)"
   else
-    echo "Warning: DNS record exists but points to different IP"
-    echo "  Domain resolves to: $RESOLVED_IP"
-    echo "  This server's IPs: ${SERVER_IPS[*]}"
-    read -ep "Continue anyway? [y/N]"$'\n' prompt_response
-    if [[ "$prompt_response" =~ ^([yY])$ ]]; then
-      echo "Ok, proceeding"
-    else 
+    gum style --foreground 214 "Warning: DNS points to $RESOLVED_IP, server IPs: ${SERVER_IPS[*]}"
+    if [[ "${NON_INTERACTIVE:-0}" != "1" ]] && ! gum confirm "Continue anyway?"; then
       echo "Come back later"
       exit 1
     fi
   fi
 fi
 
-if [[ "$INSTALL_MODE" == "node" ]]; then
-  read -ep "Enter marzban panel domain (e.g. panel.example.com):"$'\n' PANEL_DOMAIN
-  export PANEL_DOMAIN
-  read -ep "Enter panel admin username:"$'\n' PANEL_USER
-  export PANEL_USER
-  read -s -ep "Enter panel admin password:"$'\n' PANEL_PASS
-  export PANEL_PASS
-  echo
-fi
-
-if [[ "$INSTALL_MODE" == "marzban" ]]; then
-  marzban_input="y"
-else
-  marzban_input="n"
-fi
-
-read -ep "Do you want to create a user to connect to server as non-root and forbid root access? Do this on first run only. [y/N] "$'\n' configure_ssh_input
-if [[ ${configure_ssh_input,,} == "y" ]]; then
-  # Read SSH port
-  read -ep "Enter SSH port. Default 22, can't use ports: 80, 443 and 4123:"$'\n' input_ssh_port
-
-  while [[ "$input_ssh_port" -eq "80" || "$input_ssh_port" -eq "443" || "$input_ssh_port" -eq "4123" ]]; do
-    read -ep "No, ssh can't use $input_ssh_port as port, write again:"$'\n' input_ssh_port
-  done
-  # Read SSH Pubkey
-  read -ep "Enter SSH public key:"$'\n' input_ssh_pbk
-  echo "$input_ssh_pbk" > ./test_pbk
-  ssh-keygen -l -f ./test_pbk
-  PBK_STATUS=$(echo $?)
-  if [ "$PBK_STATUS" -eq 255 ]; then
-    echo "Can't verify the public key. Try again and make sure to include 'ssh-rsa' or 'ssh-ed25519' followed by 'user@pcname' at the end of the file."
-    exit
-  fi
-  rm ./test_pbk
-fi
-
-configure_warp_input="n"
-if [[ "$INSTALL_MODE" != "node" ]]; then
-  read -ep "Do you want to install WARP and use it on russian websites? [y/N] "$'\n' configure_warp_input
-  if [[ ${configure_warp_input,,} == "y" ]]; then
-    if ! curl -I https://api.cloudflareclient.com --connect-timeout 10 > /dev/null 2>&1; then
-      echo "Warp can't be used"
-      configure_warp_input="n"
+if [[ "$INSTALL_MODE" == "remnawave-node" ]]; then
+  while true; do
+    if [[ "${NON_INTERACTIVE:-0}" != "1" ]]; then
+      NODE_JOIN_TOKEN=$(gum input --char-limit=0 --placeholder "eyJ2bGVzc191cmkiOi..." --prompt "Node Join Token (base64): ")
     fi
+    export NODE_JOIN_TOKEN
+    if PARSED_JOIN=$(python3 -c '
+import base64, json, os, shlex, socket, urllib.parse
+clean_b64 = "".join(os.environ.get("NODE_JOIN_TOKEN", "").split())
+if not clean_b64:
+    raise ValueError("empty token")
+raw = base64.b64decode(clean_b64).decode("utf-8")
+data = json.loads(raw)
+vless_uri = data["vless_uri"]
+api_token = data["api_token"]
+u = urllib.parse.urlparse(vless_uri)
+qs = urllib.parse.parse_qs(u.query)
+host = u.hostname or ""
+port = str(u.port or 443)
+uuid = u.username or ""
+path = (qs.get("path") or ["/"])[0]
+ip = socket.gethostbyname(host)
+print(f"export PANEL_VLESS_URI={shlex.quote(vless_uri)}")
+print(f"export PANEL_API_TOKEN={shlex.quote(api_token)}")
+print(f"export PANEL_SERVER_HOST={shlex.quote(host)}")
+print(f"export PANEL_SERVER_PORT={shlex.quote(port)}")
+print(f"export PANEL_VLESS_UUID={shlex.quote(uuid)}")
+print(f"export PANEL_XHTTP_PATH={shlex.quote(path)}")
+print(f"export PANEL_IP={shlex.quote(ip)}")
+'); then
+      eval "$PARSED_JOIN"
+      break
+    fi
+    if [[ "${NON_INTERACTIVE:-0}" == "1" ]]; then
+      echo "Invalid NODE_JOIN_TOKEN" >&2
+      exit 1
+    fi
+    gum style --foreground 196 "Invalid or truncated Node Join Token. Paste the full base64 string."
+  done
+  gum style --foreground 42 "✓ Panel node: $PANEL_SERVER_HOST ($PANEL_IP:$PANEL_SERVER_PORT)"
+fi
+
+# SSH hardening prompt
+configure_ssh_input="${CONFIGURE_SSH:-n}"
+input_ssh_port="${SSH_PORT:-}"
+input_ssh_pbk="${SSH_PUBKEY:-}"
+is_valid_ssh_port() {
+  local p="$1"
+  [[ "$p" =~ ^[0-9]+$ ]] && (( p >= 1 && p <= 65535 )) || return 1
+  case "$p" in
+    80|443|2222|3000|3010|4111|8080) return 1 ;;
+  esac
+  return 0
+}
+if [[ "${NON_INTERACTIVE:-0}" != "1" ]]; then
+  configure_ssh_input="n"
+  if gum confirm --default=false "Create non-root SSH user and disable root/password SSH login? (First run only)"; then
+    configure_ssh_input="y"
+    input_ssh_port=$(gum input --value "22" --prompt "SSH port (cannot be 80, 443, 2222, 3000, 3010, 4111, 8080): ")
+    while ! is_valid_ssh_port "$input_ssh_port"; do
+      gum style --foreground 196 "Invalid or reserved port: $input_ssh_port"
+      input_ssh_port=$(gum input --value "22" --prompt "SSH port: ")
+    done
+
+    while true; do
+      input_ssh_pbk=$(gum input --placeholder "ssh-ed25519 AAAA... user@host" --prompt "SSH public key: ")
+      echo "$input_ssh_pbk" > ./test_pbk
+      if ssh-keygen -l -f ./test_pbk >/dev/null 2>&1; then
+        rm -f ./test_pbk
+        break
+      fi
+      rm -f ./test_pbk
+      gum style --foreground 196 "Could not verify SSH public key. Try again."
+    done
+  fi
+elif [[ "$configure_ssh_input" == "y" ]]; then
+  if [[ -n "$input_ssh_port" ]] && ! is_valid_ssh_port "$input_ssh_port"; then
+    gum style --foreground 196 "Invalid or reserved SSH_PORT: $input_ssh_port"
+    exit 1
+  fi
+  if [[ -z "$input_ssh_pbk" ]]; then
+    gum style --foreground 196 "CONFIGURE_SSH=y in NON_INTERACTIVE mode requires SSH_PUBKEY to avoid locking you out."
+    exit 1
   fi
 fi
 
-# Check congestion protocol
-if sysctl net.ipv4.tcp_congestion_control | grep bbr; then
-    echo "BBR is already used"
+# WARP prompt
+configure_warp_input="${CONFIGURE_WARP:-n}"
+if [[ "${NON_INTERACTIVE:-0}" != "1" ]]; then
+  configure_warp_input="n"
+  if gum confirm --default=false "Configure WARP (wgcf wg0) routing for Russian/geo-restricted websites?"; then
+    configure_warp_input="y"
+  fi
+fi
+
+# Enable BBR
+if sysctl net.ipv4.tcp_congestion_control | grep -q bbr; then
+  gum style --foreground 42 "✓ BBR is already enabled"
 else
-    echo "net.core.default_qdisc=fq" >> /etc/sysctl.conf
-    echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
-    sysctl -p > /dev/null
-    echo "Enabled BBR"
+  echo "net.core.default_qdisc=fq" >> /etc/sysctl.conf
+  echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
+  sysctl -p >/dev/null 2>&1 || true
+  gum style --foreground 42 "✓ Enabled BBR"
 fi
 
 export ARCH=$(dpkg --print-architecture)
 
-yq_install() {
-  wget https://github.com/mikefarah/yq/releases/latest/download/yq_linux_$ARCH -O /usr/bin/yq && chmod +x /usr/bin/yq
-}
-
-yq_install
-
-docker_install() {
-  curl -fsSL https://get.docker.com | sh
-}
-
-if ! command -v docker 2>&1 >/dev/null; then
-    docker_install
+if ! command -v yq >/dev/null 2>&1; then
+  gum spin --show-error --spinner dot --title "Installing yq..." -- \
+    bash -c "wget -q 'https://github.com/mikefarah/yq/releases/latest/download/yq_linux_${ARCH}' -O /usr/bin/yq && chmod +x /usr/bin/yq"
 fi
 
-# Generate values for XRay
-export SSH_USER=$(grep -E '^[a-z]{4,6}$' /usr/share/dict/words | shuf -n 1)
+if ! command -v docker >/dev/null 2>&1; then
+  gum spin --show-error --spinner dot --title "Installing Docker..." -- \
+    bash -c "curl -fsSL https://get.docker.com | sh"
+fi
+
+SSH_USER=""
+for _ in $(seq 1 20); do
+  cand=$(grep -E '^[a-z]{4,6}$' /usr/share/dict/words | shuf -n 1)
+  if [[ -n "$cand" ]] && ! id "$cand" >/dev/null 2>&1; then
+    SSH_USER="$cand"
+    break
+  fi
+done
+if [[ -z "$SSH_USER" ]]; then
+  SSH_USER="ops$(openssl rand -hex 3)"
+fi
+export SSH_USER
 export SSH_USER_PASS=$(tr -dc A-Za-z0-9 </dev/urandom | head -c 13; echo)
-export SSH_PORT=${input_ssh_port:-22}
-if [[ "$INSTALL_MODE" != "node" ]]; then
-  export XRAY_PIK=$(docker run --rm ghcr.io/xtls/xray-core:26.3.27 x25519 | head -n1 | cut -d' ' -f 2)
-  export XRAY_PBK=$(docker run --rm ghcr.io/xtls/xray-core:26.3.27 x25519 -i $XRAY_PIK | tail -2 | head -1 | cut -d' ' -f 3)
-  export XRAY_UUID=$(docker run --rm ghcr.io/xtls/xray-core uuid)
-fi
+export CURRENT_SSH_PORT=$(ss -tlnp 2>/dev/null | grep sshd | grep -Po '(?<=:)\d+(?= )' | head -n 1 || true)
+export SSH_PORT=${input_ssh_port:-${CURRENT_SSH_PORT:-22}}
 
-# Install marzban
-xray_setup() {
-  mkdir -p /opt/xray-vps-setup
+export VLESS_XHTTP_PATH="/$(openssl rand -hex 8)"
+export VLESS_XHTTP_UPSTREAM="127.0.0.1:4111"
+export SUB_PATH="$(openssl rand -hex 8)"
+
+setup_files() {
+  mkdir -p /opt/xray-vps-setup/site
   cd /opt/xray-vps-setup
-  wget -qO- "https://raw.githubusercontent.com/$GIT_REPO/refs/heads/$GIT_BRANCH/templates_for_script/confluence" | envsubst > ./index.html
-  if [[ "${marzban_input,,}" == "y" ]]; then
-    apt install zip unzip -y 
-    mkdir -p /opt/xray-vps-setup/marzban
-    export MARZBAN_USER=$(grep -E '^[a-z]{4,6}$' /usr/share/dict/words | shuf -n 1)
-    export MARZBAN_PASS=$(tr -dc A-Za-z0-9 </dev/urandom | head -c 13; echo)
-    export MARZBAN_PATH=$(openssl rand -hex 8)
-    export MARZBAN_SUB_PATH=$(openssl rand -hex 8)
-    mkdir -p /opt/xray-vps-setup/xray-core
-    if [[ "$ARCH" == "amd64" ]]; then
-      wget -O /tmp/xray.zip https://github.com/XTLS/Xray-core/releases/download/v26.3.27/Xray-linux-64.zip
-    elif [[ "$ARCH" == "arm64" ]]; then
-      wget -O /tmp/xray.zip https://github.com/XTLS/Xray-core/releases/download/v26.3.27/Xray-linux-arm64-v8a.zip
+
+  wget -qO ./generate-site.py "$RAW_BASE/templates_for_script/generate-site.py"
+  python3 ./generate-site.py /opt/xray-vps-setup/site
+
+  if [[ "$INSTALL_MODE" == "remnawave" ]]; then
+    if [[ -f /opt/xray-vps-setup/.env ]]; then
+      EXISTING_DB_PASS=$(grep -E '^POSTGRES_PASSWORD=' /opt/xray-vps-setup/.env | head -n1 | cut -d= -f2- || true)
     fi
-    unzip -qo /tmp/xray.zip -d /opt/xray-vps-setup/xray-core
-    wget -qO- https://raw.githubusercontent.com/$GIT_REPO/refs/heads/$GIT_BRANCH/templates_for_script/compose-marzban | envsubst > ./docker-compose.yml
-    wget -qO- https://raw.githubusercontent.com/$GIT_REPO/refs/heads/$GIT_BRANCH/templates_for_script/marzban | envsubst > ./marzban/.env
-    wget -qO- "https://raw.githubusercontent.com/$GIT_REPO/refs/heads/$GIT_BRANCH/templates_for_script/angie-marzban" | envsubst '$VLESS_DOMAIN $MARZBAN_PATH $MARZBAN_SUB_PATH' > ./angie.conf
-    wget -qO- "https://raw.githubusercontent.com/$GIT_REPO/refs/heads/$GIT_BRANCH/templates_for_script/xray" | envsubst > ./marzban/xray_config.json
+    if [[ -n "${EXISTING_DB_PASS:-}" ]]; then
+      export REMNAWAVE_DB_PASS="$EXISTING_DB_PASS"
+    else
+      docker volume rm remnawave-db-data >/dev/null 2>&1 || true
+      export REMNAWAVE_DB_PASS=$(tr -dc A-Za-z0-9 </dev/urandom | head -c 24; echo)
+    fi
+    export REMNAWAVE_APP_SECRET=$(openssl rand -hex 32)
+    export REMNAWAVE_WEBHOOK_SECRET=$(tr -dc A-Za-z0-9 </dev/urandom | head -c 64; echo)
+    export REMNAWAVE_ADMIN_PASS="$(tr -dc A-Za-z0-9 </dev/urandom | head -c 22; echo)Aa1"
+    export REMNAWAVE_METRICS_PASS="$(tr -dc A-Za-z0-9 </dev/urandom | head -c 20; echo)"
+
+    mkdir -p /opt/xray-vps-setup/orion
+    wget -qO ./orion/index.html "https://raw.githubusercontent.com/legiz-ru/Orion/main/index.html"
+    wget -qO ./docker-compose.yml "$RAW_BASE/templates_for_script/compose-remnawave"
+    wget -qO- "$RAW_BASE/templates_for_script/remnawave-env" | envsubst '$REMNAWAVE_DB_PASS $REMNAWAVE_APP_SECRET $REMNAWAVE_WEBHOOK_SECRET $REMNAWAVE_METRICS_PASS $VLESS_DOMAIN $SUB_PATH' > ./.env
+    wget -qO- "$RAW_BASE/templates_for_script/subpage-env" | envsubst '$SUB_PATH' > ./subpage.env
+    chmod 600 ./.env ./subpage.env
+    wget -qO- "$RAW_BASE/templates_for_script/angie-remnawave" | envsubst '$VLESS_DOMAIN $VLESS_XHTTP_PATH $VLESS_XHTTP_UPSTREAM $SUB_PATH' > ./angie.conf
+    wget -qO ./remnawave-bootstrap.py "$RAW_BASE/templates_for_script/remnawave-bootstrap.py"
+    chmod +x ./remnawave-bootstrap.py
+  elif [[ "$INSTALL_MODE" == "remnawave-node" ]]; then
+    wget -qO ./docker-compose.yml "$RAW_BASE/templates_for_script/compose-remnawave-node"
+    wget -qO ./.env "$RAW_BASE/templates_for_script/remnawave-node-env"
+    chmod 600 ./.env
+    wget -qO- "$RAW_BASE/templates_for_script/angie" | envsubst '$VLESS_DOMAIN $VLESS_XHTTP_PATH $VLESS_XHTTP_UPSTREAM' > ./angie.conf
+    wget -qO- "$RAW_BASE/templates_for_script/xray-client.json" | envsubst '$PANEL_SERVER_HOST $PANEL_SERVER_PORT $PANEL_VLESS_UUID $PANEL_XHTTP_PATH' > ./xray-client.json
+    chmod 600 ./xray-client.json
+    wget -qO ./remnawave-node-bootstrap.py "$RAW_BASE/templates_for_script/remnawave-node-bootstrap.py"
+    chmod +x ./remnawave-node-bootstrap.py
   else
     mkdir -p /opt/xray-vps-setup/xray
-    wget -qO- https://raw.githubusercontent.com/$GIT_REPO/refs/heads/$GIT_BRANCH/templates_for_script/compose-xray | envsubst > ./docker-compose.yml
-    wget -qO- "https://raw.githubusercontent.com/$GIT_REPO/refs/heads/$GIT_BRANCH/templates_for_script/xray" | envsubst > ./xray/config.json
-    wget -qO- "https://raw.githubusercontent.com/$GIT_REPO/refs/heads/$GIT_BRANCH/templates_for_script/angie" | envsubst '$VLESS_DOMAIN'  > ./angie.conf
+    export XRAY_UUID=$(docker run --rm ghcr.io/xtls/xray-core uuid)
+    wget -qO ./docker-compose.yml "$RAW_BASE/templates_for_script/compose-xray"
+    wget -qO- "$RAW_BASE/templates_for_script/xray" | envsubst '$XRAY_UUID $VLESS_XHTTP_PATH' > ./xray/config.json
+    chmod 600 ./xray/config.json
+    wget -qO- "$RAW_BASE/templates_for_script/angie" | envsubst '$VLESS_DOMAIN $VLESS_XHTTP_PATH $VLESS_XHTTP_UPSTREAM' > ./angie.conf
   fi
 }
 
-node_setup() {
-  mkdir -p /opt/xray-vps-setup
-  cd /opt/xray-vps-setup
-  wget -qO- "https://raw.githubusercontent.com/$GIT_REPO/refs/heads/$GIT_BRANCH/templates_for_script/confluence" | envsubst > ./index.html
-  apt install zip unzip -y
-  mkdir -p ./xray-core
-  if [[ "$ARCH" == "amd64" ]]; then
-    wget -O /tmp/xray.zip https://github.com/XTLS/Xray-core/releases/download/v26.2.6/Xray-linux-64.zip
-  elif [[ "$ARCH" == "arm64" ]]; then
-    wget -O /tmp/xray.zip https://github.com/XTLS/Xray-core/releases/download/v26.2.6/Xray-linux-arm64-v8a.zip
-  fi
-  unzip -qo /tmp/xray.zip -d ./xray-core
-  # Placeholder - will be replaced with panel cert by node_api_setup
-  touch ./ssl_client_cert.pem
-  wget -qO- "https://raw.githubusercontent.com/$GIT_REPO/refs/heads/$GIT_BRANCH/templates_for_script/compose-node" | envsubst > ./docker-compose.yml
-  wget -qO- "https://raw.githubusercontent.com/$GIT_REPO/refs/heads/$GIT_BRANCH/templates_for_script/angie" | envsubst '$VLESS_DOMAIN' > ./angie.conf
-}
-
-node_api_setup() {
-  echo "Connecting to panel at https://$PANEL_DOMAIN..."
-  TOKEN=$(curl -sf -X POST "https://$PANEL_DOMAIN/api/admin/token" \
-    -H "Content-Type: application/x-www-form-urlencoded" \
-    --data-urlencode "username=$PANEL_USER" \
-    --data-urlencode "password=$PANEL_PASS" \
-    | yq '.access_token')
-
-  if [[ -z "$TOKEN" || "$TOKEN" == "null" ]]; then
-    echo "Failed to authenticate with panel. Check credentials and panel availability."
-    exit 1
-  fi
-
-  echo "Fetching SSL client certificate from panel..."
-  CERT_HTTP=$(curl -s -o /tmp/node_settings.json -w "%{http_code}" \
-    "https://$PANEL_DOMAIN/api/node/settings" \
-    -H "Authorization: Bearer $TOKEN" || echo "000")
-  if [[ "$CERT_HTTP" != "200" ]]; then
-    echo "Failed to fetch node settings (HTTP $CERT_HTTP):"
-    cat /tmp/node_settings.json
-    exit 1
-  fi
-  python3 -c "import json,sys; print(json.load(open('/tmp/node_settings.json'))['certificate'], end='')" \
-    > /opt/xray-vps-setup/ssl_client_cert.pem
-
-  NODE_IP=$(hostname -I | awk '{print $1}')
-  NODE_NAME=$(hostname)
-
-  echo "Creating node '$NODE_NAME' ($NODE_IP) on panel..."
-  NODE_HTTP=$(curl -s -o /tmp/node_response.json -w "%{http_code}" \
-    -X POST "https://$PANEL_DOMAIN/api/node" \
-    -H "Authorization: Bearer $TOKEN" \
-    -H "Content-Type: application/json" \
-    -d "{\"name\":\"$NODE_NAME\",\"address\":\"$NODE_IP\",\"port\":62001,\"api_port\":62002,\"add_as_new_host\":false}" || echo "000")
-  if [[ "$NODE_HTTP" == "200" ]]; then
-    NODE_ID=$(cat /tmp/node_response.json | yq '.id')
-    echo "Node created with ID: $NODE_ID"
-  elif [[ "$NODE_HTTP" == "409" ]]; then
-    echo "Node already exists on panel, reusing..."
-    NODES_HTTP=$(curl -s -o /tmp/nodes_list.json -w "%{http_code}" \
-      "https://$PANEL_DOMAIN/api/nodes" \
-      -H "Authorization: Bearer $TOKEN" || echo "000")
-    if [[ "$NODES_HTTP" != "200" ]]; then
-      echo "Failed to fetch nodes list (HTTP $NODES_HTTP):"
-      cat /tmp/nodes_list.json
-      exit 1
-    fi
-    NODE_ID=$(python3 -c "import json,sys; nodes=json.load(open('/tmp/nodes_list.json')); print(next(str(n['id']) for n in nodes if n['address']=='$NODE_IP'))")
-    echo "Existing node ID: $NODE_ID"
-  else
-    echo "Failed to create node (HTTP $NODE_HTTP):"
-    cat /tmp/node_response.json
-    exit 1
-  fi
-
-  echo "Updating xray config serverNames with node domain..."
-  CONFIG_HTTP=$(curl -s -o /tmp/xray_config.json -w "%{http_code}" \
-    "https://$PANEL_DOMAIN/api/core/config" \
-    -H "Authorization: Bearer $TOKEN" || echo "000")
-  if [[ "$CONFIG_HTTP" != "200" ]]; then
-    echo "Failed to fetch xray config (HTTP $CONFIG_HTTP):"
-    cat /tmp/xray_config.json
-    exit 1
-  fi
-
-  export NODE_DOMAIN="$VLESS_DOMAIN"
-  cat > /tmp/update_servernames.py << 'PYEOF'
-import json, os
-with open('/tmp/xray_config.json') as f:
-    config = json.load(f)
-node_domain = os.environ['NODE_DOMAIN']
-for inbound in config.get('inbounds', []):
-    stream = inbound.get('streamSettings', {})
-    reality = stream.get('realitySettings', {})
-    if 'serverNames' in reality and node_domain not in reality['serverNames']:
-        reality['serverNames'].append(node_domain)
-print(json.dumps(config))
-PYEOF
-  python3 /tmp/update_servernames.py > /tmp/xray_config_updated.json \
-    || { echo "Failed to process xray config JSON"; exit 1; }
-  curl -s -o /dev/null \
-    -X PUT "https://$PANEL_DOMAIN/api/core/config" \
-    -H "Authorization: Bearer $TOKEN" \
-    -H "Content-Type: application/json" \
-    -d @/tmp/xray_config_updated.json || true
-  echo "serverNames updated."
-
-  echo "Fetching inbounds and current hosts..."
-  INBOUNDS_HTTP=$(curl -s -o /tmp/marzban_inbounds.json -w "%{http_code}" \
-    "https://$PANEL_DOMAIN/api/inbounds" \
-    -H "Authorization: Bearer $TOKEN" || echo "000")
-  if [[ "$INBOUNDS_HTTP" != "200" ]]; then
-    echo "Failed to fetch inbounds (HTTP $INBOUNDS_HTTP):"
-    cat /tmp/marzban_inbounds.json
-    exit 1
-  fi
-  HOSTS_HTTP=$(curl -s -o /tmp/marzban_hosts.json -w "%{http_code}" \
-    "https://$PANEL_DOMAIN/api/hosts" \
-    -H "Authorization: Bearer $TOKEN" || echo "000")
-  if [[ "$HOSTS_HTTP" != "200" ]]; then
-    echo "Failed to fetch hosts (HTTP $HOSTS_HTTP):"
-    cat /tmp/marzban_hosts.json
-    exit 1
-  fi
-
-  export HOST_NODE_NAME="$NODE_NAME"
-  export HOST_PANEL_USER="$PANEL_USER"
-  cat > /tmp/update_hosts.py << 'PYEOF'
-import json, os
-with open('/tmp/marzban_hosts.json') as f:
-    hosts = json.load(f)
-with open('/tmp/marzban_inbounds.json') as f:
-    inbounds = json.load(f)
-node_domain = os.environ['NODE_DOMAIN']
-node_name = os.environ['HOST_NODE_NAME']
-panel_user = os.environ['HOST_PANEL_USER']
-inbound_info = {}
-for protocol, inbound_list in inbounds.items():
-    for inbound in inbound_list:
-        tag = inbound.get('tag', '')
-        network = inbound.get('network', 'tcp')
-        inbound_info[tag] = {'protocol': protocol, 'network': network}
-for inbound_tag, host_list in hosts.items():
-    info = inbound_info.get(inbound_tag, {})
-    protocol = info.get('protocol', inbound_tag)
-    transport = info.get('network', 'tcp')
-    remark = f'{node_name} ({panel_user}) [{protocol} - {transport}]'
-    host_list.append({
-        'remark': remark,
-        'address': node_domain,
-        'port': None,
-        'sni': node_domain,
-        'host': None,
-        'path': None,
-        'security': 'inbound_default',
-        'alpn': '',
-        'fingerprint': 'chrome',
-        'allowinsecure': None,
-        'is_disabled': None,
-        'mux_enable': None,
-        'fragment_setting': None,
-        'noise_setting': None,
-        'random_user_agent': None,
-        'use_sni_as_host': None,
-    })
-print(json.dumps(hosts))
-PYEOF
-  python3 /tmp/update_hosts.py > /tmp/marzban_hosts_updated.json \
-    || { echo "Failed to process hosts JSON"; exit 1; }
-  curl -s -o /dev/null \
-    -X PUT "https://$PANEL_DOMAIN/api/hosts" \
-    -H "Authorization: Bearer $TOKEN" \
-    -H "Content-Type: application/json" \
-    -d @/tmp/marzban_hosts_updated.json || true
-  echo "Panel hosts updated."
-
-  echo "Panel configuration complete!"
-}
-
-if [[ "$INSTALL_MODE" == "node" ]]; then
-  node_setup
-else
-  xray_setup
-fi
+setup_files
 
 sshd_edit() {
-  wget -qO- https://raw.githubusercontent.com/$GIT_REPO/refs/heads/$GIT_BRANCH/templates_for_script/00-disable-password | envsubst > /etc/ssh/sshd_config.d/00-disable-password.conf
+  wget -qO- "$RAW_BASE/templates_for_script/00-disable-password" | envsubst '$SSH_PORT' > /etc/ssh/sshd_config.d/00-disable-password.conf
   systemctl daemon-reload
   systemctl restart ssh
 }
 
 add_user() {
-  useradd $SSH_USER -s /bin/bash
-  usermod -aG sudo $SSH_USER
-  echo $SSH_USER:$SSH_USER_PASS | chpasswd
-  mkdir -p /home/$SSH_USER/.ssh
-  touch /home/$SSH_USER/.ssh/authorized_keys
-  echo $input_ssh_pbk >> /home/$SSH_USER/.ssh/authorized_keys
-  chmod 700 /home/$SSH_USER/.ssh/
-  chmod 600 /home/$SSH_USER/.ssh/authorized_keys
-  chown $SSH_USER:$SSH_USER -R /home/$SSH_USER
-  usermod -aG docker $SSH_USER
+  useradd -m -s /bin/bash "$SSH_USER"
+  if getent group sudo >/dev/null 2>&1; then
+    usermod -aG sudo "$SSH_USER"
+  elif getent group wheel >/dev/null 2>&1; then
+    usermod -aG wheel "$SSH_USER"
+  fi
+  echo "$SSH_USER:$SSH_USER_PASS" | chpasswd
+  mkdir -p "/home/$SSH_USER/.ssh"
+  touch "/home/$SSH_USER/.ssh/authorized_keys"
+  grep -qxF "$input_ssh_pbk" "/home/$SSH_USER/.ssh/authorized_keys" || echo "$input_ssh_pbk" >> "/home/$SSH_USER/.ssh/authorized_keys"
+  chmod 700 "/home/$SSH_USER/.ssh/"
+  chmod 600 "/home/$SSH_USER/.ssh/authorized_keys"
+  chown "$SSH_USER:$SSH_USER" -R "/home/$SSH_USER"
+  usermod -aG docker "$SSH_USER"
+}
+
+ensure_rule() {
+  local cmd="$1"; shift
+  "$cmd" -C "$@" >/dev/null 2>&1 || "$cmd" -A "$@"
+}
+
+edit_iptables() {
+  ensure_rule iptables INPUT -p icmp -j ACCEPT
+  ensure_rule iptables INPUT -m state --state RELATED,ESTABLISHED -j ACCEPT
+  ensure_rule iptables INPUT -i docker0 -j ACCEPT
+  ensure_rule iptables INPUT -i br-+ -j ACCEPT
+  ensure_rule iptables INPUT -p tcp -m state --state NEW -m tcp --dport "$SSH_PORT" -j ACCEPT
+  ensure_rule iptables INPUT -p tcp -m tcp --dport 80 -j ACCEPT
+  ensure_rule iptables INPUT -p tcp -m tcp --dport 443 -j ACCEPT
+  if [[ "$INSTALL_MODE" == "remnawave-node" ]]; then
+    while iptables -D INPUT -p tcp -m tcp --dport 2222 -j REJECT --reject-with tcp-reset >/dev/null 2>&1; do :; done
+    while iptables -D INPUT -s "$PANEL_IP" -p tcp -m tcp --dport 2222 -j ACCEPT >/dev/null 2>&1; do :; done
+    iptables -A INPUT -s "$PANEL_IP" -p tcp -m tcp --dport 2222 -j ACCEPT
+    iptables -A INPUT -p tcp -m tcp --dport 2222 -j REJECT --reject-with tcp-reset
+  fi
+  ensure_rule iptables INPUT -i lo -j ACCEPT
+  ensure_rule iptables OUTPUT -o lo -j ACCEPT
+  iptables -P INPUT DROP
+
+  if command -v ip6tables >/dev/null 2>&1; then
+    ensure_rule ip6tables INPUT -p ipv6-icmp -j ACCEPT 2>/dev/null || true
+    ensure_rule ip6tables INPUT -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
+    ensure_rule ip6tables INPUT -p tcp -m state --state NEW -m tcp --dport "$SSH_PORT" -j ACCEPT 2>/dev/null || true
+    ensure_rule ip6tables INPUT -p tcp -m tcp --dport 80 -j ACCEPT 2>/dev/null || true
+    ensure_rule ip6tables INPUT -p tcp -m tcp --dport 443 -j ACCEPT 2>/dev/null || true
+    if [[ "$INSTALL_MODE" == "remnawave-node" ]]; then
+      ensure_rule ip6tables INPUT -p tcp -m tcp --dport 2222 -j REJECT --reject-with tcp-reset 2>/dev/null || true
+    fi
+    ensure_rule ip6tables INPUT -i lo -j ACCEPT 2>/dev/null || true
+    ensure_rule ip6tables OUTPUT -o lo -j ACCEPT 2>/dev/null || true
+    ip6tables -P INPUT DROP 2>/dev/null || true
+  fi
 }
 
 debconf-set-selections <<EOF
 iptables-persistent iptables-persistent/autosave_v4 boolean true
 iptables-persistent iptables-persistent/autosave_v6 boolean true
 EOF
-apt-get install iptables-persistent netfilter-persistent -y
+apt-get install -y -qq iptables-persistent netfilter-persistent
 
-edit_iptables_node() {
-  PANEL_IP=$(dig +short $PANEL_DOMAIN | tail -n1)
-  iptables -A INPUT -s $PANEL_IP -p tcp -m tcp --dport 62001 -j ACCEPT
-  iptables -A INPUT -s $PANEL_IP -p tcp -m tcp --dport 62002 -j ACCEPT
-  iptables -A INPUT -p tcp -m tcp --dport 62001 -j REJECT --reject-with tcp-reset
-  iptables -A INPUT -p tcp -m tcp --dport 62002 -j REJECT --reject-with tcp-reset
-}
-
-# Configure iptables
-edit_iptables() {
-  iptables -A INPUT -p icmp -j ACCEPT
-  iptables -A INPUT -m state --state RELATED,ESTABLISHED -j ACCEPT
-  iptables -A INPUT -p tcp -m state --state NEW -m tcp --dport $SSH_PORT -j ACCEPT
-  iptables -A INPUT -p tcp -m tcp --dport 80 -j ACCEPT
-  iptables -A INPUT -p tcp -m tcp --dport 443 -j ACCEPT
-  iptables -A INPUT -i lo -j ACCEPT
-  iptables -A OUTPUT -o lo -j ACCEPT
-  iptables -P INPUT DROP
-}
-if [[ "$INSTALL_MODE" == "node" ]]; then
-  edit_iptables_node
-fi
-if [[ ${configure_ssh_input,,} == "y" ]]; then
-  echo "New user for ssh: $SSH_USER, password for user: $SSH_USER_PASS. New port for SSH: $SSH_PORT."
+if [[ "$configure_ssh_input" == "y" ]]; then
   add_user
   sshd_edit
-  edit_iptables
+  gum style \
+    --border rounded \
+    --border-foreground 214 \
+    --padding "1 2" \
+    "SSH user created (save these credentials now!):" \
+    "SSH user: $SSH_USER" \
+    "SSH password: $SSH_USER_PASS" \
+    "SSH port: $SSH_PORT"
 fi
-netfilter-persistent save
+edit_iptables
+netfilter-persistent save >/dev/null 2>&1 || true
 
-# WARP Install function
 warp_install() {
-  apt install gpg -y
-  echo "If this fails then warp won't be added to routing and everything will work without it"
-  curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
-  echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | tee /etc/apt/sources.list.d/cloudflare-client.list
-  apt update 
-  apt install cloudflare-warp -y
-  
-  echo "y" | warp-cli registration new
-  export TRY_WARP=$(echo $?)
-  if [[ $TRY_WARP != 0 ]]; then
-    echo "Couldn't connect to WARP"
-    exit 0
-  else
-    warp-cli mode proxy
-    warp-cli proxy port 40000
-    warp-cli connect
-    if [[ "${marzban_input,,}" == "y" ]]; then
-      export XRAY_CONFIG_WARP="/opt/xray-vps-setup/marzban/xray_config.json"
-    else
-      export XRAY_CONFIG_WARP="/opt/xray-vps-setup/xray/config.json"
-    fi
-    yq eval \
-    '.outbounds += {"tag": "warp","protocol": "socks","settings": {"servers": [{"address": "127.0.0.1","port": 40000}]}}' \
-    -i $XRAY_CONFIG_WARP
-    yq eval \
-    '.routing.rules += {"outboundTag": "warp", "domain": ["geosite:category-ru", "regexp:.*\\.xn--$", "regexp:.*\\.ru$", "regexp:.*\\.su$"]}' \
-    -i $XRAY_CONFIG_WARP
-    docker compose -f /opt/xray-vps-setup/docker-compose.yml down && docker compose -f /opt/xray-vps-setup/docker-compose.yml up -d
+  apt-get install -y -qq wireguard-tools
+  if [ ! -f /etc/wireguard/wg0.conf ]; then
+    WGCF_VER=$(curl -fsSL https://api.github.com/repos/ViRb3/wgcf/releases/latest | python3 -c "import json,sys; print(json.load(sys.stdin)['tag_name'].lstrip('v'))" 2>/dev/null || echo "2.3.1")
+    curl -fsSL "https://github.com/ViRb3/wgcf/releases/download/v${WGCF_VER}/wgcf_${WGCF_VER}_linux_${ARCH}" -o /usr/local/bin/wgcf
+    chmod +x /usr/local/bin/wgcf
+    mkdir -p /etc/wireguard
+    (
+      cd /etc/wireguard
+      wgcf register --accept-tos
+      wgcf generate
+      python3 - <<'PYEOF'
+with open("/etc/wireguard/wgcf-profile.conf") as f:
+    lines = [l for l in f if not l.startswith("DNS =")]
+out = []
+for l in lines:
+    out.append(l)
+    if l.strip() == "[Interface]":
+        out.append("Table = 51820\n")
+        out.append("PostUp = ip rule add oif %i lookup 51820; ip -6 rule add oif %i lookup 51820 || true\n")
+        out.append("PostDown = ip rule del oif %i lookup 51820 || true; ip -6 rule del oif %i lookup 51820 || true\n")
+with open("/etc/wireguard/wg0.conf", "w") as f:
+    f.writelines(out)
+PYEOF
+    )
+    chmod 600 /etc/wireguard/wg0.conf /etc/wireguard/wgcf-account.toml /etc/wireguard/wgcf-profile.conf 2>/dev/null || true
+  fi
+  systemctl enable --now wg-quick@wg0
+
+  if [[ "$INSTALL_MODE" == "xray" ]]; then
+    yq eval '.outbounds += [{"tag": "native-warp", "protocol": "freedom", "streamSettings": {"sockopt": {"interface": "wg0"}}}]' -i /opt/xray-vps-setup/xray/config.json
+    yq eval '.routing.rules += [{"domain": ["geosite:category-ru", "regexp:.*\\.xn--$", "regexp:.*\\.ru$", "regexp:.*\\.su$", "geosite:category-ip-geo-detect", "geosite:tiktok", "geosite:wikidot"], "outboundTag": "native-warp"}]' -i /opt/xray-vps-setup/xray/config.json
   fi
 }
 
-end_script() {
-  if [[ ${configure_warp_input,,} == "y" ]]; then
-    warp_install
-  fi
+warp_enabled="false"
+if [[ "$configure_warp_input" == "y" ]]; then
+  export -f warp_install
+  gum spin --show-error --spinner dot --title "Installing and connecting WARP (wgcf wg0)..." -- bash -c "warp_install" || true
+  warp_enabled="true"
+fi
 
-  if [[ "$INSTALL_MODE" == "node" ]]; then
-    node_api_setup
-  fi
+if ! docker info >/dev/null 2>&1; then
+  systemctl start docker >/dev/null 2>&1 || true
+fi
 
+if [[ "$INSTALL_MODE" == "remnawave-node" ]]; then
+  export NODE_IP=$(hostname -I | awk '{print $1}')
+  export NODE_NAME=$(hostname)
+
+  cleanup_tmp_xray() {
+    docker rm -f xray-tmp-client >/dev/null 2>&1 || true
+    rm -f /opt/xray-vps-setup/xray-client.json
+  }
+  trap cleanup_tmp_xray EXIT
+
+  docker rm -f xray-tmp-client >/dev/null 2>&1 || true
+  gum spin --show-error --spinner dot --title "Connecting to panel via temporary Xray client..." -- \
+    docker run -d --name xray-tmp-client --network host \
+      -v /opt/xray-vps-setup/xray-client.json:/etc/xray/config.json:ro \
+      ghcr.io/xtls/xray-core:latest run -c /etc/xray/config.json
+
+  XRAY_HTTP_PROXY="http://127.0.0.1:10808" \
+  PANEL_API_TOKEN="$PANEL_API_TOKEN" \
+  VLESS_DOMAIN="$VLESS_DOMAIN" \
+  VLESS_XHTTP_PATH="$VLESS_XHTTP_PATH" \
+  ENABLE_WARP="$warp_enabled" \
+  NODE_NAME="$NODE_NAME" \
+  NODE_IP="$NODE_IP" \
+  ENV_FILE="/opt/xray-vps-setup/.env" \
+  PANEL_SERVER_HOST="$PANEL_SERVER_HOST" \
+  PANEL_SERVER_PORT="$PANEL_SERVER_PORT" \
+  PANEL_VLESS_UUID="$PANEL_VLESS_UUID" \
+  PANEL_XHTTP_PATH="$PANEL_XHTTP_PATH" \
+  python3 /opt/xray-vps-setup/remnawave-node-bootstrap.py >/dev/null
+
+  cleanup_tmp_xray
+  trap - EXIT
+fi
+
+gum spin --show-error --spinner dot --title "Starting Docker containers..." -- \
   docker compose -f /opt/xray-vps-setup/docker-compose.yml up -d
 
-  if [[ "$INSTALL_MODE" == "marzban" ]]; then
-    echo "Waiting for marzban to start..."
-    sleep 5
-    docker exec marzban marzban-cli admin import-from-env \
-      || echo "Warning: admin import failed - run 'docker exec marzban marzban-cli admin import-from-env' manually"
+if [[ "$INSTALL_MODE" == "remnawave" ]]; then
+  BOOTSTRAP_FILE=$(mktemp)
+  trap 'rm -f "$BOOTSTRAP_FILE"' EXIT
+  export PANEL_URL="http://127.0.0.1:3000"
+  export PANEL_ADMIN_USER="admin"
+  export PANEL_ADMIN_PASS="$REMNAWAVE_ADMIN_PASS"
+  export VLESS_XHTTP_PATH
+  export VLESS_DOMAIN
+  export ENABLE_WARP="$warp_enabled"
+  export ENV_FILE="/opt/xray-vps-setup/.env"
+  export SUBPAGE_ENV_FILE="/opt/xray-vps-setup/subpage.env"
+  gum spin --show-error --spinner dot --title "Bootstrapping Remnawave panel, node and Orion sub-page..." -- \
+    sh -c 'exec python3 /opt/xray-vps-setup/remnawave-bootstrap.py > "$1"' _ "$BOOTSTRAP_FILE"
+  BOOTSTRAP_OUT=$(cat "$BOOTSTRAP_FILE")
+  rm -f "$BOOTSTRAP_FILE"
+  trap - EXIT
 
-    echo "Updating panel default host with domain $VLESS_DOMAIN..."
-    PANEL_TOKEN=$(curl -sf -X POST "https://$VLESS_DOMAIN/api/admin/token" \
-      -H "Content-Type: application/x-www-form-urlencoded" \
-      --data-urlencode "username=$MARZBAN_USER" \
-      --data-urlencode "password=$MARZBAN_PASS" \
-      | python3 -c "import json,sys; print(json.load(sys.stdin)['access_token'])" || echo "")
-    if [[ -n "$PANEL_TOKEN" && "$PANEL_TOKEN" != "null" ]]; then
-      PHOSTS_HTTP=$(curl -s -o /tmp/panel_hosts.json -w "%{http_code}" \
-        "https://$VLESS_DOMAIN/api/hosts" \
-        -H "Authorization: Bearer $PANEL_TOKEN" || echo "000")
-      if [[ "$PHOSTS_HTTP" == "200" ]]; then
-        export PANEL_HOST_DOMAIN="$VLESS_DOMAIN"
-        python3 << 'PYEOF' > /tmp/panel_hosts_updated.json
-import json, os
-with open('/tmp/panel_hosts.json') as f:
-    hosts = json.load(f)
-domain = os.environ['PANEL_HOST_DOMAIN']
-for host_list in hosts.values():
-    for host in host_list:
-        host['address'] = domain
-        host['sni'] = domain
-print(json.dumps(hosts))
-PYEOF
-        curl -s -o /dev/null \
-          -X PUT "https://$VLESS_DOMAIN/api/hosts" \
-          -H "Authorization: Bearer $PANEL_TOKEN" \
-          -H "Content-Type: application/json" \
-          -d @/tmp/panel_hosts_updated.json || true
-        echo "Panel host updated."
-      else
-        echo "Warning: could not fetch panel hosts (HTTP $PHOSTS_HTTP) - update address/SNI manually"
-      fi
-    else
-      echo "Warning: could not authenticate to panel API - update default host address/SNI to $VLESS_DOMAIN manually"
-    fi
-  fi
+  gum spin --show-error --spinner dot --title "Restarting RemnaNode & Subscription Page..." -- \
+    docker compose -f /opt/xray-vps-setup/docker-compose.yml up -d --force-recreate remnanode remnawave-subscription-page
 
-  if [[ "$INSTALL_MODE" == "node" ]]; then
-    final_msg="Marzban node installed!
-Node: $(hostname)
-Node domain: $VLESS_DOMAIN
-Panel: https://$PANEL_DOMAIN
-Node service port: 62001
-    "
-  elif [[ "${marzban_input,,}" == "y" ]]; then
-    final_msg="Marzban panel location: https://$VLESS_DOMAIN/$MARZBAN_PATH
-User: $MARZBAN_USER
-Password: $MARZBAN_PASS
-    "
-  else
-    xray_config=$(wget -qO- "https://raw.githubusercontent.com/$GIT_REPO/refs/heads/$GIT_BRANCH/templates_for_script/xray_outbound" | envsubst)
-    singbox_config=$(wget -qO- "https://raw.githubusercontent.com/$GIT_REPO/refs/heads/$GIT_BRANCH/templates_for_script/sing_box_outbound" | envsubst)
+  VLESS_URI=$(echo "$BOOTSTRAP_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['vless_uri'])")
+  SUB_URL=$(echo "$BOOTSTRAP_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['subscription_url'])")
+  NODE_JOIN_TOKEN=$(echo "$BOOTSTRAP_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['node_join_token'])")
 
-    final_msg="Clipboard string format:
-vless://$XRAY_UUID@$VLESS_DOMAIN:443?type=tcp&security=reality&pbk=$XRAY_PBK&fp=chrome&sni=$VLESS_DOMAIN&sid=&spx=%2F&flow=xtls-rprx-vision#Script
+  clear 2>/dev/null || true
+  gum style \
+    --border rounded \
+    --border-foreground 42 \
+    --padding "1 2" \
+    "Remnawave Panel + Node + Orion installed!" \
+    "" \
+    "Panel URL (via admin VPN only): http://panel.internal" \
+    "Panel User: admin" \
+    "Panel Password: $REMNAWAVE_ADMIN_PASS"
 
-XRay outbound config:
-$xray_config
+  echo ""
+  gum style --foreground 42 --bold "Admin Subscription URL (Orion):"
+  echo "$SUB_URL"
+  echo ""
+  gum style --foreground 42 --bold "Admin VLESS XHTTP URI:"
+  echo "$VLESS_URI"
+  echo ""
+  gum style --foreground 42 --bold "Node Join Token (base64, paste when adding new nodes):"
+  echo "$NODE_JOIN_TOKEN"
+  echo ""
+elif [[ "$INSTALL_MODE" == "remnawave-node" ]]; then
+  clear 2>/dev/null || true
+  gum style \
+    --border rounded \
+    --border-foreground 42 \
+    --padding "1 2" \
+    "Remnawave Node installed and registered!" \
+    "" \
+    "Node Name: $NODE_NAME" \
+    "Node Domain: $VLESS_DOMAIN" \
+    "Node IP: $NODE_IP" \
+    "Port 2222 restricted to panel IP: $PANEL_IP" \
+    "XHTTP Path: $VLESS_XHTTP_PATH"
+else
+  VLESS_URI="vless://${XRAY_UUID}@${VLESS_DOMAIN}:443?type=xhttp&security=tls&path=${VLESS_XHTTP_PATH}&extra=%7B%22xmux%22%3A%7B%22maxConnections%22%3A4%7D%7D#admin"
 
-Sing-box outbound config:
-$singbox_config
+  clear 2>/dev/null || true
+  gum style \
+    --border rounded \
+    --border-foreground 42 \
+    --padding "1 2" \
+    "Xray VLESS XHTTP installed!" \
+    "" \
+    "UUID: $XRAY_UUID" \
+    "XHTTP Path: $VLESS_XHTTP_PATH"
+  echo ""
+  gum style --foreground 42 --bold "VLESS URI:"
+  echo "$VLESS_URI"
+  echo ""
+fi
 
-Plain data:
-PBK: $XRAY_PBK, UUID: $XRAY_UUID
-    "
-  fi
-
-  clear
-  echo "$final_msg"
-  if [[ ${configure_ssh_input,,} == "y" ]]; then
-    echo "SSH user: $SSH_USER, SSH password: $SSH_USER_PASS, SSH port: $SSH_PORT"
-  fi
-}
-
-end_script
 set +e

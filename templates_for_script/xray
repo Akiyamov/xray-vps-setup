@@ -1,78 +1,59 @@
 {
   "log": {
-    "loglevel": "none"
+    "loglevel": "info"
   },
   "inbounds": [
     {
-      "tag": "VLESS TCP VISION REALITY",
-      "listen": "0.0.0.0",
-      "port": 443,
+      "tag": "VLESS XHTTP",
+      "port": 4111,
+      "listen": "127.0.0.1",
       "protocol": "vless",
       "settings": {
         "clients": [
           {
             "id": "$XRAY_UUID",
-            "email": "default",
-            "flow": "xtls-rprx-vision"
+            "email": "admin"
           }
         ],
         "decryption": "none"
       },
-      "streamSettings": {
-        "network": "tcp",
-        "security": "reality",
-        "realitySettings": {
-          "xver": 1,
-          "dest": "127.0.0.1:4123",
-          "serverNames": [
-            "$VLESS_DOMAIN"
-          ],
-          "privateKey": "$XRAY_PIK",
-          "publicKey": "$XRAY_PBK",
-          "shortIds": [
-            ""
-          ]
-        }
-      },
       "sniffing": {
         "enabled": true,
+        "routeOnly": true,
         "destOverride": [
           "http",
           "tls"
-        ],
-        "routeOnly": true
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": {
+          "path": "$VLESS_XHTTP_PATH"
+        }
       }
     }
   ],
   "outbounds": [
     {
-      "protocol": "freedom",
-      "tag": "direct",
-      "settings": {
-        "domainStrategy": "UseIPv4"
-      }
+      "tag": "DIRECT",
+      "protocol": "freedom"
     },
     {
-      "protocol": "blackhole",
-      "tag": "block"
+      "tag": "BLOCK",
+      "protocol": "blackhole"
     }
   ],
   "routing": {
+    "domainStrategy": "IPIfNonMatch",
     "rules": [
       {
-        "protocol": "bittorrent",
-        "outboundTag": "block"
+        "protocol": ["bittorrent"],
+        "outboundTag": "BLOCK"
+      },
+      {
+        "ip": ["geoip:private"],
+        "outboundTag": "BLOCK"
       }
-    ],
-    "domainStrategy": "IPIfNonMatch"
-  },
-  "dns": {
-    "servers": [
-      "1.1.1.1",
-      "8.8.8.8"
-    ],
-    "queryStrategy": "UseIPv4",
-    "disableFallback": false,
-    "tag": "dns-aux"
+    ]
   }
 }

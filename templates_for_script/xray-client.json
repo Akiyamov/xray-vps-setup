@@ -1,0 +1,42 @@
+{
+  "log": {"loglevel": "warning"},
+  "inbounds": [
+    {
+      "tag": "http-in",
+      "port": 10808,
+      "listen": "127.0.0.1",
+      "protocol": "http"
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "vless-out",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "$PANEL_SERVER_HOST",
+            "port": $PANEL_SERVER_PORT,
+            "users": [
+              {
+                "id": "$PANEL_VLESS_UUID",
+                "encryption": "none"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "$PANEL_SERVER_HOST",
+          "fingerprint": "chrome"
+        },
+        "xhttpSettings": {
+          "path": "$PANEL_XHTTP_PATH"
+        }
+      }
+    }
+  ]
+}

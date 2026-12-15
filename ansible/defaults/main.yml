@@ -1,0 +1,4 @@
+---
+setup_variant: remnawave
+vless_xhttp_upstream: "127.0.0.1:4111"
+setup_warp: false

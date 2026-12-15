@@ -1,0 +1,76 @@
+---
+- name: Populate service facts
+  ansible.builtin.service_facts:
+
+- name: Get the current SSH listening port
+  shell: "ss -tlnp | grep sshd | grep -Po '(?<=:)\\d+(?= )' | head -n 1"
+  register: ssh_port_output
+  changed_when: false
+
+- name: Set SSH_PORT and domain variables
+  set_fact:
+    SSH_PORT: "{{ ssh_port_output.stdout | default('22', true) | trim }}"
+    vless_domain: "{{ domain | default(vless.domain) }}"
+    vless_xhttp_path: "{{ vless_xhttp_path | default('/' + lookup('password', '/dev/null length=16 chars=hexdigits') | lower) }}"
+    sub_path: "{{ sub_path | default(lookup('password', '/dev/null length=16 chars=hexdigits') | lower) }}"
+
+- name: Install docker
+  include_tasks: install_docker.yml
+  when: ansible_facts.services['docker.service'] is undefined
+
+- name: Install/update yq
+  include_tasks: install_yq.yml
+
+- name: Install remnawave
+  include_tasks: install_remnawave.yml
+  when: setup_variant == "remnawave"
+
+- name: Install xray
+  include_tasks: install_xray.yml
+  when: setup_variant == "xray"
+
+- name: Install warp
+  include_tasks: setup_warp.yml
+  when: setup_warp | default(false) | bool
+
+- name: Start proxy stack
+  community.docker.docker_compose_v2:
+    project_src: /opt/xray-vps-setup
+    files:
+      - docker-compose.yml
+
+- name: Bootstrap remnawave panel and node
+  shell:
+    cmd: python3 /opt/xray-vps-setup/remnawave-bootstrap.py
+  environment:
+    PANEL_URL: "http://127.0.0.1:3000"
+    PANEL_ADMIN_USER: "admin"
+    PANEL_ADMIN_PASS: "{{ REMNAWAVE_ADMIN_PASS }}"
+    VLESS_XHTTP_PATH: "{{ vless_xhttp_path }}"
+    VLESS_DOMAIN: "{{ vless_domain }}"
+    ENABLE_WARP: "{{ setup_warp | default(false) | bool | string | lower }}"
+    ENV_FILE: "/opt/xray-vps-setup/.env"
+    SUBPAGE_ENV_FILE: "/opt/xray-vps-setup/subpage.env"
+  register: remnawave_bootstrap
+  no_log: true
+  when: setup_variant == "remnawave"
+
+- name: Restart remnanode and subscription-page with generated tokens
+  community.docker.docker_compose_v2:
+    project_src: /opt/xray-vps-setup
+    files:
+      - docker-compose.yml
+    services:
+      - remnanode
+      - remnawave-subscription-page
+    recreate: always
+  when: setup_variant == "remnawave"
+
+- name: Print Remnawave access info
+  debug:
+    msg: "{{ remnawave_bootstrap.stdout | from_json }}"
+  when: setup_variant == "remnawave"
+
+- name: End xray
+  include_tasks: end_xray.yml
+  when: setup_variant == "xray"
