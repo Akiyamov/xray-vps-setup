@@ -13,6 +13,119 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 
+print_join_token_from_db() {
+  python3 - <<'PYEOF'
+import base64, hashlib, hmac, json, os, subprocess, sys
+
+env_path = os.environ.get("ENV_FILE", "/opt/xray-vps-setup/.env")
+if not os.path.exists(env_path):
+    print(f"ERROR: {env_path} not found. Run this on the Remnawave panel server.", file=sys.stderr)
+    sys.exit(1)
+
+env = {}
+with open(env_path, encoding="utf-8") as f:
+    for line in f:
+        line = line.strip()
+        if "=" in line and not line.startswith("#"):
+            k, v = line.split("=", 1)
+            env[k] = v.strip().strip('"')
+
+if "APP_SECRET" not in env:
+    print("ERROR: APP_SECRET not found in .env. Is this the panel server (not a node)?", file=sys.stderr)
+    sys.exit(1)
+
+pg_user = env.get("POSTGRES_USER", "postgres")
+pg_db = env.get("POSTGRES_DB", "postgres")
+
+def psql(sql):
+    return subprocess.check_output(
+        ["docker", "exec", "remnawave-db", "psql", "-U", pg_user, "-d", pg_db, "-At", "-F", "|", "-c", sql],
+        text=True,
+    ).strip()
+
+panel_domain = env.get("SUB_PUBLIC_DOMAIN", "").split("/", 1)[0].replace("'", "''")
+try:
+    vless_uuid = psql("SELECT vless_uuid FROM users WHERE username = 'admin' LIMIT 1")
+    host_row = psql(
+        f"SELECT address, port, path FROM hosts "
+        f"WHERE path IS NOT NULL AND path <> '' "
+        f"ORDER BY (address = '{panel_domain}') DESC, view_position ASC, uuid ASC LIMIT 1"
+    )
+    tok_row = psql(
+        "SELECT uuid, extract(epoch from created_at)::bigint, extract(epoch from expire_at)::bigint "
+        "FROM api_tokens WHERE expire_at > now() "
+        "ORDER BY (name = 'node-setup') DESC, created_at DESC LIMIT 1"
+    )
+except subprocess.CalledProcessError as exc:
+    print(f"ERROR: failed to query remnawave-db: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+if not vless_uuid or not host_row or not tok_row:
+    print("ERROR: missing admin user, XHTTP host, or active API token in remnawave-db.", file=sys.stderr)
+    sys.exit(1)
+
+address, port, path = host_row.split("|", 2)
+uid, iat, exp = tok_row.split("|", 2)
+b64u = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+hdr = b64u(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
+pay = b64u(json.dumps({"uuid": uid, "username": None, "role": "API", "iat": int(iat), "exp": int(exp)}, separators=(",", ":")).encode())
+sig = b64u(hmac.new(env["APP_SECRET"].encode("utf-8"), f"{hdr}.{pay}".encode(), hashlib.sha256).digest())
+api_token = f"{hdr}.{pay}.{sig}"
+
+vless_uri = (
+    f"vless://{vless_uuid}@{address}:{port}"
+    f"?type=xhttp&security=tls&path={path}"
+    f"&extra=%7B%22xmux%22%3A%7B%22maxConnections%22%3A4%7D%7D#admin"
+)
+join_token = base64.b64encode(
+    json.dumps({"vless_uri": vless_uri, "api_token": api_token}, separators=(",", ":")).encode("utf-8")
+).decode("ascii")
+print(join_token)
+PYEOF
+}
+
+render_singbox_smux_json() {
+  local server="$1" uuid="$2"
+  python3 - "$server" "$uuid" <<'PYEOF'
+import ipaddress, json, sys
+server, uuid = sys.argv[1], sys.argv[2]
+tls = {"enabled": True, "utls": {"enabled": True, "fingerprint": "chrome"}}
+try:
+    ipaddress.ip_address(server)
+except ValueError:
+    tls["server_name"] = server
+print(json.dumps({
+    "type": "vless",
+    "tag": "proxy",
+    "server": server,
+    "server_port": 443,
+    "uuid": uuid,
+    "tls": tls,
+    "multiplex": {
+        "enabled": True,
+        "protocol": "smux",
+        "max_connections": 4,
+        "min_streams": 4,
+        "padding": True,
+    },
+}, indent=2))
+PYEOF
+}
+
+for arg in "$@"; do
+  case "$arg" in
+    --join-token|--show-join-token)
+      print_join_token_from_db
+      exit 0
+      ;;
+  esac
+done
+
+if [[ "${INSTALL_MODE:-}" == "join-token" ]]; then
+  print_join_token_from_db
+  exit 0
+fi
+
 # Ensure interactive runs stay alive inside tmux if SSH disconnects
 if [[ -z "${TMUX:-}" && "${NON_INTERACTIVE:-0}" != "1" && "${SKIP_TMUX:-0}" != "1" ]]; then
   if ! command -v tmux >/dev/null 2>&1; then
@@ -63,9 +176,16 @@ if [[ "${NON_INTERACTIVE:-0}" != "1" ]]; then
     --header "What do you want to install?" \
     "remnawave (panel + node on same server)" \
     "remnawave-node (node for existing panel)" \
-    "xray (standalone)")
+    "xray (standalone)" \
+    "join-token (get Node Join Token from existing panel)")
 
-  if [[ "$MODE_CHOICE" == remnawave-node* ]]; then
+  if [[ "$MODE_CHOICE" == join-token* ]]; then
+    echo ""
+    gum style --foreground 42 --bold "Script Node Join Token (paste ONLY into vps-setup.sh on new nodes, NOT into RemnaNode SECRET_KEY):"
+    print_join_token_from_db
+    echo ""
+    exit 0
+  elif [[ "$MODE_CHOICE" == remnawave-node* ]]; then
     export INSTALL_MODE="remnawave-node"
   elif [[ "$MODE_CHOICE" == remnawave* ]]; then
     export INSTALL_MODE="remnawave"
@@ -130,6 +250,10 @@ else
 fi
 
 if [[ "$INSTALL_MODE" == "remnawave-node" ]]; then
+  JOIN_TOKEN_HINT="To get it on the panel server, run:\nbash <(wget -qO- $RAW_BASE/vps-setup.sh) --join-token"
+  if [[ "${NON_INTERACTIVE:-0}" != "1" ]]; then
+    gum style --foreground 245 "Tip: $JOIN_TOKEN_HINT"
+  fi
   while true; do
     if [[ "${NON_INTERACTIVE:-0}" != "1" ]]; then
       NODE_JOIN_TOKEN=$(gum input --char-limit=0 --placeholder "eyJ2bGVzc191cmkiOi..." --prompt "Script Node Join Token (base64, from vps-setup.sh on panel): ")
@@ -138,24 +262,25 @@ if [[ "$INSTALL_MODE" == "remnawave-node" ]]; then
     PARSE_ERR_FILE=$(mktemp)
     if PARSED_JOIN=$(python3 -c '
 import base64, ipaddress, json, os, shlex, socket, sys, urllib.parse
+hint = f"To get it on the panel server, run:\nbash <(wget -qO- {os.environ.get(\"RAW_BASE\", \"\")}/vps-setup.sh) --join-token"
 clean_b64 = "".join(os.environ.get("NODE_JOIN_TOKEN", "").split())
 if not clean_b64:
-    print("Empty token. Paste the full base64 Node Join Token from vps-setup.sh on the panel server.", file=sys.stderr)
+    print(f"Empty token. Paste the full base64 Script Node Join Token.\n{hint}", file=sys.stderr)
     sys.exit(1)
 try:
     raw = base64.b64decode(clean_b64, validate=True).decode("utf-8")
     data = json.loads(raw)
 except Exception:
-    print("Invalid or truncated base64 JSON. Paste the full single-line Node Join Token.", file=sys.stderr)
+    print(f"Invalid or truncated base64 JSON. Paste the full single-line Node Join Token.\n{hint}", file=sys.stderr)
     sys.exit(1)
 if not isinstance(data, dict):
-    print("Invalid Node Join Token payload.", file=sys.stderr)
+    print(f"Invalid Node Join Token payload.\n{hint}", file=sys.stderr)
     sys.exit(1)
 if any(k in data for k in ("nodeCertPem", "nodeKeyPem", "caCertPem", "jwtPublicKey")):
-    print("You pasted a Remnawave panel SECRET_KEY, not the Script Node Join Token.\nPaste the Node Join Token printed at the end of vps-setup.sh on the panel server (contains vless_uri + api_token).", file=sys.stderr)
+    print(f"You pasted a Remnawave panel SECRET_KEY, not the Script Node Join Token.\n{hint}", file=sys.stderr)
     sys.exit(1)
 if "vless_uri" not in data or "api_token" not in data:
-    print("Token is missing vless_uri or api_token. Paste the Script Node Join Token printed by vps-setup.sh on the panel server.", file=sys.stderr)
+    print(f"Token is missing vless_uri or api_token.\n{hint}", file=sys.stderr)
     sys.exit(1)
 vless_uri = data["vless_uri"]
 api_token = data["api_token"]
@@ -687,6 +812,7 @@ if [[ "$INSTALL_MODE" == "remnawave" ]]; then
 
   VLESS_URI=$(echo "$BOOTSTRAP_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['vless_uri'])")
   VLESS_TCP_URI=$(echo "$BOOTSTRAP_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['vless_tcp_uri'])")
+  ADMIN_VLESS_UUID=$(echo "$BOOTSTRAP_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['admin_vless_uuid'])")
   SUB_URL=$(echo "$BOOTSTRAP_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['subscription_url'])")
   NODE_JOIN_TOKEN=$(echo "$BOOTSTRAP_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['node_join_token'])")
 
@@ -711,6 +837,9 @@ if [[ "$INSTALL_MODE" == "remnawave" ]]; then
   gum style --foreground 42 --bold "Admin VLESS TCP TLS URI (port 443):"
   echo "$VLESS_TCP_URI"
   echo ""
+  gum style --foreground 42 --bold "sing-box outbound JSON with SMUX (for podkop):"
+  render_singbox_smux_json "$VLESS_DOMAIN" "$ADMIN_VLESS_UUID"
+  echo ""
   gum style --foreground 42 --bold "Script Node Join Token (paste ONLY into vps-setup.sh on new nodes, NOT into RemnaNode SECRET_KEY):"
   echo "$NODE_JOIN_TOKEN"
   echo ""
@@ -727,6 +856,10 @@ elif [[ "$INSTALL_MODE" == "remnawave-node" ]]; then
     "Node IP: $NODE_IP" \
     "Port 2222 restricted to panel IP: $PANEL_IP" \
     "XHTTP Path: $VLESS_XHTTP_PATH"
+  echo ""
+  gum style --foreground 42 --bold "sing-box outbound JSON with SMUX (for podkop):"
+  render_singbox_smux_json "$VLESS_DOMAIN" "$PANEL_VLESS_UUID"
+  echo ""
 else
   VLESS_URI="vless://${XRAY_UUID}@${VLESS_DOMAIN}:443?type=xhttp&security=tls&path=${VLESS_XHTTP_PATH}&extra=%7B%22xmux%22%3A%7B%22maxConnections%22%3A4%7D%7D#admin"
   VLESS_TCP_URI="vless://${XRAY_UUID}@${VLESS_DOMAIN}:443?type=tcp&security=tls#admin-tcp"
@@ -746,6 +879,9 @@ else
   echo ""
   gum style --foreground 42 --bold "VLESS TCP TLS URI:"
   echo "$VLESS_TCP_URI"
+  echo ""
+  gum style --foreground 42 --bold "sing-box outbound JSON with SMUX (for podkop):"
+  render_singbox_smux_json "$VLESS_DOMAIN" "$XRAY_UUID"
   echo ""
 fi
 
