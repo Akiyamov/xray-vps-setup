@@ -84,9 +84,9 @@ print(join_token)
 PYEOF
 }
 
-render_singbox_smux_json() {
-  local server="$1" uuid="$2"
-  python3 - "$server" "$uuid" <<'PYEOF'
+save_singbox_smux_json() {
+  local server="$1" uuid="$2" out="/opt/xray-vps-setup/sing-box-smux.json"
+  python3 - "$server" "$uuid" > "$out" <<'PYEOF'
 import ipaddress, json, sys
 server, uuid = sys.argv[1], sys.argv[2]
 tls = {"enabled": True, "utls": {"enabled": True, "fingerprint": "chrome"}}
@@ -110,6 +110,7 @@ print(json.dumps({
     },
 }, indent=2))
 PYEOF
+  chmod 600 "$out"
 }
 
 for arg in "$@"; do
@@ -837,13 +838,15 @@ if [[ "$INSTALL_MODE" == "remnawave" ]]; then
   gum style --foreground 42 --bold "Admin VLESS TCP TLS URI (port 443):"
   echo "$VLESS_TCP_URI"
   echo ""
-  gum style --foreground 42 --bold "sing-box outbound JSON with SMUX (for podkop):"
-  render_singbox_smux_json "$VLESS_DOMAIN" "$ADMIN_VLESS_UUID"
+  save_singbox_smux_json "$VLESS_DOMAIN" "$ADMIN_VLESS_UUID"
+  gum style --foreground 42 --bold "sing-box outbound JSON with SMUX (for podkop) saved to /opt/xray-vps-setup/sing-box-smux.json:"
+  echo "cat /opt/xray-vps-setup/sing-box-smux.json"
   echo ""
   gum style --foreground 42 --bold "Script Node Join Token (paste ONLY into vps-setup.sh on new nodes, NOT into RemnaNode SECRET_KEY):"
   echo "$NODE_JOIN_TOKEN"
   echo ""
 elif [[ "$INSTALL_MODE" == "remnawave-node" ]]; then
+  save_singbox_smux_json "$VLESS_DOMAIN" "$PANEL_VLESS_UUID"
   clear 2>/dev/null || true
   gum style \
     --border rounded \
@@ -857,12 +860,13 @@ elif [[ "$INSTALL_MODE" == "remnawave-node" ]]; then
     "Port 2222 restricted to panel IP: $PANEL_IP" \
     "XHTTP Path: $VLESS_XHTTP_PATH"
   echo ""
-  gum style --foreground 42 --bold "sing-box outbound JSON with SMUX (for podkop):"
-  render_singbox_smux_json "$VLESS_DOMAIN" "$PANEL_VLESS_UUID"
+  gum style --foreground 42 --bold "sing-box outbound JSON with SMUX (for podkop) saved to /opt/xray-vps-setup/sing-box-smux.json:"
+  echo "cat /opt/xray-vps-setup/sing-box-smux.json"
   echo ""
 else
   VLESS_URI="vless://${XRAY_UUID}@${VLESS_DOMAIN}:443?type=xhttp&security=tls&path=${VLESS_XHTTP_PATH}&extra=%7B%22xmux%22%3A%7B%22maxConnections%22%3A4%7D%7D#admin"
   VLESS_TCP_URI="vless://${XRAY_UUID}@${VLESS_DOMAIN}:443?type=tcp&security=tls#admin-tcp"
+  save_singbox_smux_json "$VLESS_DOMAIN" "$XRAY_UUID"
 
   clear 2>/dev/null || true
   gum style \
@@ -880,8 +884,14 @@ else
   gum style --foreground 42 --bold "VLESS TCP TLS URI:"
   echo "$VLESS_TCP_URI"
   echo ""
-  gum style --foreground 42 --bold "sing-box outbound JSON with SMUX (for podkop):"
-  render_singbox_smux_json "$VLESS_DOMAIN" "$XRAY_UUID"
+  gum style --foreground 42 --bold "sing-box outbound JSON with SMUX (for podkop) saved to /opt/xray-vps-setup/sing-box-smux.json:"
+  echo "cat /opt/xray-vps-setup/sing-box-smux.json"
+  echo ""
+fi
+
+if [[ -n "${TMUX:-}" ]]; then
+  gum style --foreground 245 \
+    "tmux controls: scroll = Ctrl+B then [ (arrows/PgUp/PgDn, q to exit scroll) | detach = Ctrl+B then d | close = exit"
   echo ""
 fi
 
