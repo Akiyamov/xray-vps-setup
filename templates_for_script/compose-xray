@@ -18,7 +18,9 @@ services:
     user: root
     volumes:
       - ./xray:/etc/xray
-    entrypoint: ["xray", "-config", "/etc/xray/config.json"]
+      - ./bin/xray:/usr/local/bin/xray:ro
+      - ./ssl:/ssl:ro
+    entrypoint: ["/usr/local/bin/xray", "run", "-c", "/etc/xray/config.json"]
 
 volumes:
   angie-data:

@@ -13,18 +13,10 @@
       "tag": "vless-out",
       "protocol": "vless",
       "settings": {
-        "vnext": [
-          {
-            "address": "$PANEL_SERVER_HOST",
-            "port": $PANEL_SERVER_PORT,
-            "users": [
-              {
-                "id": "$PANEL_VLESS_UUID",
-                "encryption": "none"
-              }
-            ]
-          }
-        ]
+        "address": "$PANEL_SERVER_HOST",
+        "port": $PANEL_SERVER_PORT,
+        "id": "$PANEL_VLESS_UUID",
+        "encryption": "none"
       },
       "streamSettings": {
         "network": "xhttp",

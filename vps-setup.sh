@@ -2,9 +2,9 @@
 
 set -e
 
-export GIT_BRANCH="main"
-export GIT_REPO="Akiyamov/xray-vps-setup"
-export RAW_BASE="https://raw.githubusercontent.com/$GIT_REPO/refs/heads/$GIT_BRANCH"
+export GIT_BRANCH="${GIT_BRANCH:-main}"
+export GIT_REPO="${GIT_REPO:-Akiyamov/xray-vps-setup}"
+export RAW_BASE="${RAW_BASE:-https://raw.githubusercontent.com/$GIT_REPO/refs/heads/$GIT_BRANCH}"
 
 if [ "$EUID" -ne 0 ]; then
   echo "Please run as root"
@@ -57,7 +57,7 @@ if [[ "${NON_INTERACTIVE:-0}" != "1" ]]; then
     --padding "1 2" \
     --margin "1 0" \
     "xray-vps-setup" \
-    "VLESS XHTTP + Angie + Remnawave (+ Orion)"
+    "VLESS TCP TLS + XHTTP TLS (443) + Angie + Remnawave"
 
   MODE_CHOICE=$(gum choose \
     --header "What do you want to install?" \
@@ -132,16 +132,31 @@ fi
 if [[ "$INSTALL_MODE" == "remnawave-node" ]]; then
   while true; do
     if [[ "${NON_INTERACTIVE:-0}" != "1" ]]; then
-      NODE_JOIN_TOKEN=$(gum input --char-limit=0 --placeholder "eyJ2bGVzc191cmkiOi..." --prompt "Node Join Token (base64): ")
+      NODE_JOIN_TOKEN=$(gum input --char-limit=0 --placeholder "eyJ2bGVzc191cmkiOi..." --prompt "Script Node Join Token (base64, from vps-setup.sh on panel): ")
     fi
     export NODE_JOIN_TOKEN
+    PARSE_ERR_FILE=$(mktemp)
     if PARSED_JOIN=$(python3 -c '
-import base64, ipaddress, json, os, shlex, socket, urllib.parse
+import base64, ipaddress, json, os, shlex, socket, sys, urllib.parse
 clean_b64 = "".join(os.environ.get("NODE_JOIN_TOKEN", "").split())
 if not clean_b64:
-    raise ValueError("empty token")
-raw = base64.b64decode(clean_b64).decode("utf-8")
-data = json.loads(raw)
+    print("Empty token. Paste the full base64 Node Join Token from vps-setup.sh on the panel server.", file=sys.stderr)
+    sys.exit(1)
+try:
+    raw = base64.b64decode(clean_b64, validate=True).decode("utf-8")
+    data = json.loads(raw)
+except Exception:
+    print("Invalid or truncated base64 JSON. Paste the full single-line Node Join Token.", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(data, dict):
+    print("Invalid Node Join Token payload.", file=sys.stderr)
+    sys.exit(1)
+if any(k in data for k in ("nodeCertPem", "nodeKeyPem", "caCertPem", "jwtPublicKey")):
+    print("You pasted a Remnawave panel SECRET_KEY, not the Script Node Join Token.\nPaste the Node Join Token printed at the end of vps-setup.sh on the panel server (contains vless_uri + api_token).", file=sys.stderr)
+    sys.exit(1)
+if "vless_uri" not in data or "api_token" not in data:
+    print("Token is missing vless_uri or api_token. Paste the Script Node Join Token printed by vps-setup.sh on the panel server.", file=sys.stderr)
+    sys.exit(1)
 vless_uri = data["vless_uri"]
 api_token = data["api_token"]
 u = urllib.parse.urlparse(vless_uri)
@@ -150,7 +165,14 @@ host = u.hostname or ""
 port = str(u.port or 443)
 uuid = u.username or ""
 path = (qs.get("path") or ["/"])[0]
-ip = socket.gethostbyname(host)
+if not host or not uuid:
+    print("Malformed vless_uri inside Node Join Token.", file=sys.stderr)
+    sys.exit(1)
+try:
+    ip = socket.gethostbyname(host)
+except OSError as exc:
+    print(f"Could not resolve panel host {host!r}: {exc}", file=sys.stderr)
+    sys.exit(1)
 try:
     ipaddress.ip_address(host)
     panel_sni = ""
@@ -164,15 +186,18 @@ print(f"export PANEL_VLESS_UUID={shlex.quote(uuid)}")
 print(f"export PANEL_XHTTP_PATH={shlex.quote(path)}")
 print(f"export PANEL_IP={shlex.quote(ip)}")
 print(f"export PANEL_SNI={shlex.quote(panel_sni)}")
-'); then
+' 2>"$PARSE_ERR_FILE"); then
+      rm -f "$PARSE_ERR_FILE"
       eval "$PARSED_JOIN"
       break
     fi
+    PARSE_ERR=$(cat "$PARSE_ERR_FILE")
+    rm -f "$PARSE_ERR_FILE"
     if [[ "${NON_INTERACTIVE:-0}" == "1" ]]; then
-      echo "Invalid NODE_JOIN_TOKEN" >&2
+      echo "$PARSE_ERR" >&2
       exit 1
     fi
-    gum style --foreground 196 "Invalid or truncated Node Join Token. Paste the full base64 string."
+    gum style --foreground 196 "$PARSE_ERR"
   done
   gum style --foreground 42 "✓ Panel node: $PANEL_SERVER_HOST ($PANEL_IP:$PANEL_SERVER_PORT)"
 fi
@@ -185,7 +210,7 @@ is_valid_ssh_port() {
   local p="$1"
   [[ "$p" =~ ^[0-9]+$ ]] && (( p >= 1 && p <= 65535 )) || return 1
   case "$p" in
-    80|443|2222|3000|3010|4111|8080) return 1 ;;
+    80|443|2222|3000|3010|4111|8001|8002|8080) return 1 ;;
   esac
   return 0
 }
@@ -193,7 +218,7 @@ if [[ "${NON_INTERACTIVE:-0}" != "1" ]]; then
   configure_ssh_input="n"
   if gum confirm --default=false "Create non-root SSH user and disable root/password SSH login? (First run only)"; then
     configure_ssh_input="y"
-    input_ssh_port=$(gum input --value "22" --prompt "SSH port (cannot be 80, 443, 2222, 3000, 3010, 4111, 8080): ")
+    input_ssh_port=$(gum input --value "22" --prompt "SSH port (cannot be 80, 443, 2222, 3000, 3010, 4111, 8001, 8002, 8080): ")
     while ! is_valid_ssh_port "$input_ssh_port"; do
       gum style --foreground 196 "Invalid or reserved port: $input_ssh_port"
       input_ssh_port=$(gum input --value "22" --prompt "SSH port: ")
@@ -265,15 +290,50 @@ if [[ -z "$SSH_USER" ]]; then
 fi
 export SSH_USER
 export SSH_USER_PASS=$(tr -dc A-Za-z0-9 </dev/urandom | head -c 13; echo)
-export CURRENT_SSH_PORT=$(ss -tlnp 2>/dev/null | grep sshd | grep -Po '(?<=:)\d+(?= )' | head -n 1 || true)
-export SSH_PORT=${input_ssh_port:-${CURRENT_SSH_PORT:-22}}
+detect_ssh_port() {
+  local p=""
+  if [[ -n "${SSH_CONNECTION:-}" ]]; then
+    p=$(awk '{print $4}' <<< "$SSH_CONNECTION" || true)
+  fi
+  if [[ -z "$p" ]] && command -v sshd >/dev/null 2>&1; then
+    p=$(sshd -T 2>/dev/null | awk '/^port /{print $2; exit}' || true)
+  fi
+  if [[ -z "$p" ]]; then
+    p=$(systemctl show ssh.socket sshd.socket -p Listen 2>/dev/null | grep -Po '(?<=:)\d+' | head -n 1 || true)
+  fi
+  if [[ -z "$p" ]]; then
+    p=$(ss -tlnp 2>/dev/null | grep sshd | grep -Po '(?<=:)\d+(?= )' | head -n 1 || true)
+  fi
+  echo "${p:-22}"
+}
+export CURRENT_SSH_PORT=$(detect_ssh_port)
+export SSH_PORT=${input_ssh_port:-$CURRENT_SSH_PORT}
 
 export VLESS_XHTTP_PATH="/$(openssl rand -hex 8)"
 export VLESS_XHTTP_UPSTREAM="127.0.0.1:4111"
 export SUB_PATH="$(openssl rand -hex 8)"
 
+install_xray_core() {
+  mkdir -p /opt/xray-vps-setup/bin
+  local asset
+  case "$ARCH" in
+    amd64) asset="Xray-linux-64" ;;
+    arm64) asset="Xray-linux-arm64-v8a" ;;
+    *) echo "Unsupported architecture for Jolymmiles/Xray-core: $ARCH" >&2; exit 1 ;;
+  esac
+  local tag
+  tag=$(curl -fsSL https://api.github.com/repos/Jolymmiles/Xray-core/releases/latest \
+    | python3 -c "import json,sys; print(json.load(sys.stdin)['tag_name'])" 2>/dev/null || echo "v26.12.23-1733")
+  curl -fsSL "https://github.com/Jolymmiles/Xray-core/releases/download/${tag}/${asset}" -o /opt/xray-vps-setup/bin/xray.tmp
+  chmod +x /opt/xray-vps-setup/bin/xray.tmp
+  mv /opt/xray-vps-setup/bin/xray.tmp /opt/xray-vps-setup/bin/xray
+}
+export -f install_xray_core
+gum spin --show-error --spinner dot --title "Downloading Jolymmiles/Xray-core..." -- \
+  bash -c "install_xray_core"
+
 setup_files() {
-  mkdir -p /opt/xray-vps-setup/site /opt/xray-vps-setup/ssl /opt/xray-vps-setup/acme-webroot
+  mkdir -p /opt/xray-vps-setup/site /opt/xray-vps-setup/ssl /opt/xray-vps-setup/acme-webroot /opt/xray-vps-setup/bin
   cd /opt/xray-vps-setup
 
   wget -qO ./generate-site.py "$RAW_BASE/templates_for_script/generate-site.py"
@@ -314,43 +374,11 @@ setup_files() {
     chmod +x ./remnawave-node-bootstrap.py
   else
     mkdir -p /opt/xray-vps-setup/xray
-    export XRAY_UUID=$(docker run --rm ghcr.io/xtls/xray-core uuid)
+    export XRAY_UUID=$(/opt/xray-vps-setup/bin/xray uuid)
     wget -qO ./docker-compose.yml "$RAW_BASE/templates_for_script/compose-xray"
     wget -qO- "$RAW_BASE/templates_for_script/xray" | envsubst '$XRAY_UUID $VLESS_XHTTP_PATH' > ./xray/config.json
     chmod 600 ./xray/config.json
     wget -qO- "$RAW_BASE/templates_for_script/angie" | envsubst '$VLESS_DOMAIN $VLESS_XHTTP_PATH $VLESS_XHTTP_UPSTREAM' > ./angie.conf
-  fi
-
-  if [[ "$USE_IP_CERT" == "1" ]]; then
-    python3 - <<'PYEOF'
-import re
-with open("/opt/xray-vps-setup/angie.conf", "r", encoding="utf-8") as f:
-    cfg = f.read()
-cfg = re.sub(r"^\s*acme_client\s+vless\s+[^\n]+\n", "", cfg, flags=re.MULTILINE)
-cfg = re.sub(
-    r"\s*server\s*\{\s*listen\s+443\s+ssl\s+default_server;.*?ssl_reject_handshake\s+on;.*?\}",
-    "",
-    cfg,
-    flags=re.DOTALL,
-)
-cfg = re.sub(
-    r"(listen\s+443\s+ssl)(?!\s+default_server);",
-    r"\1 default_server;",
-    cfg,
-)
-cfg = re.sub(
-    r"(listen\s+\[::\]:443\s+ssl)(?!\s+default_server);",
-    r"\1 default_server;",
-    cfg,
-)
-cfg = re.sub(
-    r"acme\s+vless;\s*ssl_certificate\s+\$acme_cert_vless;\s*ssl_certificate_key\s+\$acme_cert_key_vless;",
-    "ssl_certificate /ssl/fullchain.crt;\n        ssl_certificate_key /ssl/key.key;",
-    cfg,
-)
-with open("/opt/xray-vps-setup/angie.conf", "w", encoding="utf-8") as f:
-    f.write(cfg)
-PYEOF
   fi
 }
 
@@ -384,12 +412,52 @@ ensure_rule() {
   "$cmd" -C "$@" >/dev/null 2>&1 || "$cmd" -A "$@"
 }
 
+setup_nftables() {
+  local ssh_ports="$SSH_PORT"
+  if [[ "$CURRENT_SSH_PORT" != "$SSH_PORT" ]]; then
+    ssh_ports="$SSH_PORT, $CURRENT_SSH_PORT"
+  fi
+  local node_rules=""
+  if [[ "$INSTALL_MODE" == "remnawave-node" ]]; then
+    node_rules="        ip saddr $PANEL_IP tcp dport 2222 accept
+        tcp dport 2222 reject with tcp reset"
+  fi
+
+  mkdir -p /etc/nftables.d
+  cat > /etc/nftables.d/xray-vps-setup.nft <<EOF
+table inet xray_vps_setup {
+    chain input {
+        type filter hook input priority 0; policy drop;
+        iifname "lo" accept
+        ct state established,related accept
+        meta l4proto { icmp, ipv6-icmp } accept
+        iifname { "docker0", "br-*" } accept
+        tcp dport { ${ssh_ports}, 80, 443 } accept
+${node_rules}
+    }
+}
+EOF
+
+  nft delete table inet xray_vps_setup 2>/dev/null || true
+  nft -f /etc/nftables.d/xray-vps-setup.nft
+
+  if [[ ! -f /etc/nftables.conf ]]; then
+    printf '#!/usr/sbin/nft -f\ninclude "/etc/nftables.d/xray-vps-setup.nft"\n' > /etc/nftables.conf
+  elif ! grep -qF '/etc/nftables.d/xray-vps-setup.nft' /etc/nftables.conf; then
+    echo 'include "/etc/nftables.d/xray-vps-setup.nft"' >> /etc/nftables.conf
+  fi
+  systemctl enable nftables >/dev/null 2>&1 || true
+}
+
 edit_iptables() {
   ensure_rule iptables INPUT -p icmp -j ACCEPT
   ensure_rule iptables INPUT -m state --state RELATED,ESTABLISHED -j ACCEPT
   ensure_rule iptables INPUT -i docker0 -j ACCEPT
   ensure_rule iptables INPUT -i br-+ -j ACCEPT
   ensure_rule iptables INPUT -p tcp -m state --state NEW -m tcp --dport "$SSH_PORT" -j ACCEPT
+  if [[ "$CURRENT_SSH_PORT" != "$SSH_PORT" ]]; then
+    ensure_rule iptables INPUT -p tcp -m state --state NEW -m tcp --dport "$CURRENT_SSH_PORT" -j ACCEPT
+  fi
   ensure_rule iptables INPUT -p tcp -m tcp --dport 80 -j ACCEPT
   ensure_rule iptables INPUT -p tcp -m tcp --dport 443 -j ACCEPT
   if [[ "$INSTALL_MODE" == "remnawave-node" ]]; then
@@ -406,6 +474,9 @@ edit_iptables() {
     ensure_rule ip6tables INPUT -p ipv6-icmp -j ACCEPT 2>/dev/null || true
     ensure_rule ip6tables INPUT -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
     ensure_rule ip6tables INPUT -p tcp -m state --state NEW -m tcp --dport "$SSH_PORT" -j ACCEPT 2>/dev/null || true
+    if [[ "$CURRENT_SSH_PORT" != "$SSH_PORT" ]]; then
+      ensure_rule ip6tables INPUT -p tcp -m state --state NEW -m tcp --dport "$CURRENT_SSH_PORT" -j ACCEPT 2>/dev/null || true
+    fi
     ensure_rule ip6tables INPUT -p tcp -m tcp --dport 80 -j ACCEPT 2>/dev/null || true
     ensure_rule ip6tables INPUT -p tcp -m tcp --dport 443 -j ACCEPT 2>/dev/null || true
     if [[ "$INSTALL_MODE" == "remnawave-node" ]]; then
@@ -417,11 +488,26 @@ edit_iptables() {
   fi
 }
 
-debconf-set-selections <<EOF
+setup_firewall() {
+  if ! command -v nft >/dev/null 2>&1; then
+    apt-get install -y -qq nftables >/dev/null 2>&1 || true
+  fi
+  if command -v nft >/dev/null 2>&1 && nft list ruleset >/dev/null 2>&1; then
+    setup_nftables
+    gum style --foreground 42 "✓ Firewall configured via nftables"
+  elif command -v iptables >/dev/null 2>&1; then
+    debconf-set-selections <<EOF
 iptables-persistent iptables-persistent/autosave_v4 boolean true
 iptables-persistent iptables-persistent/autosave_v6 boolean true
 EOF
-apt-get install -y -qq iptables-persistent netfilter-persistent
+    apt-get install -y -qq iptables-persistent netfilter-persistent >/dev/null 2>&1 || true
+    edit_iptables
+    netfilter-persistent save >/dev/null 2>&1 || true
+    gum style --foreground 42 "✓ Firewall configured via iptables"
+  else
+    gum style --foreground 214 "Warning: neither nftables nor iptables is usable on this host; skipping firewall setup."
+  fi
+}
 
 if [[ "$configure_ssh_input" == "y" ]]; then
   add_user
@@ -435,8 +521,7 @@ if [[ "$configure_ssh_input" == "y" ]]; then
     "SSH password: $SSH_USER_PASS" \
     "SSH port: $SSH_PORT"
 fi
-edit_iptables
-netfilter-persistent save >/dev/null 2>&1 || true
+setup_firewall
 
 warp_install() {
   apt-get install -y -qq wireguard-tools
@@ -488,17 +573,18 @@ if [[ "$INSTALL_MODE" == "remnawave-node" ]]; then
   export NODE_IP=$(hostname -I | awk '{print $1}')
   export NODE_NAME=$(hostname)
 
+  TMP_XRAY_PID=""
   cleanup_tmp_xray() {
-    docker rm -f xray-tmp-client >/dev/null 2>&1 || true
+    if [[ -n "${TMP_XRAY_PID:-}" ]]; then
+      kill "$TMP_XRAY_PID" >/dev/null 2>&1 || true
+      wait "$TMP_XRAY_PID" >/dev/null 2>&1 || true
+    fi
     rm -f /opt/xray-vps-setup/xray-client.json
   }
   trap cleanup_tmp_xray EXIT
 
-  docker rm -f xray-tmp-client >/dev/null 2>&1 || true
-  gum spin --show-error --spinner dot --title "Connecting to panel via temporary Xray client..." -- \
-    docker run -d --name xray-tmp-client --network host \
-      -v /opt/xray-vps-setup/xray-client.json:/etc/xray/config.json:ro \
-      ghcr.io/xtls/xray-core:latest run -c /etc/xray/config.json
+  /opt/xray-vps-setup/bin/xray run -c /opt/xray-vps-setup/xray-client.json >/dev/null 2>&1 &
+  TMP_XRAY_PID=$!
 
   XRAY_HTTP_PROXY="http://127.0.0.1:10808" \
   PANEL_API_TOKEN="$PANEL_API_TOKEN" \
@@ -512,13 +598,14 @@ if [[ "$INSTALL_MODE" == "remnawave-node" ]]; then
   PANEL_SERVER_PORT="$PANEL_SERVER_PORT" \
   PANEL_VLESS_UUID="$PANEL_VLESS_UUID" \
   PANEL_XHTTP_PATH="$PANEL_XHTTP_PATH" \
-  python3 /opt/xray-vps-setup/remnawave-node-bootstrap.py >/dev/null
+  gum spin --show-error --spinner dot --title "Registering node with panel via temporary Xray tunnel..." -- \
+    python3 /opt/xray-vps-setup/remnawave-node-bootstrap.py >/dev/null
 
   cleanup_tmp_xray
   trap - EXIT
 fi
 
-issue_ip_cert() {
+issue_tls_cert() {
   apt-get install -y -qq socat
   export HOME=/root
   if [[ ! -f /root/.acme.sh/acme.sh ]]; then
@@ -531,31 +618,49 @@ issue_ip_cert() {
   if [[ -z "${ACME_EMAIL:-}" ]]; then
     sed -i '/^ACCOUNT_EMAIL=/d' /root/.acme.sh/account.conf 2>/dev/null || true
   fi
-  /root/.acme.sh/acme.sh --issue \
-    -d "$VLESS_DOMAIN" \
-    --standalone \
-    --server letsencrypt \
-    --certificate-profile shortlived \
-    --keylength ec-384 \
-    --days 3
+
+  local challenge_args=(--standalone)
+  if ss -tln 2>/dev/null | grep -qE ':80\s'; then
+    challenge_args=(-w /opt/xray-vps-setup/acme-webroot)
+  fi
+
+  local rc=0
+  if [[ "$USE_IP_CERT" == "1" ]]; then
+    /root/.acme.sh/acme.sh --issue \
+      -d "$VLESS_DOMAIN" \
+      "${challenge_args[@]}" \
+      --server letsencrypt \
+      --certificate-profile shortlived \
+      --keylength ec-384 \
+      --days 3 || rc=$?
+  else
+    /root/.acme.sh/acme.sh --issue \
+      -d "$VLESS_DOMAIN" \
+      "${challenge_args[@]}" \
+      --server letsencrypt \
+      --keylength ec-384 || rc=$?
+  fi
+  if [[ "$rc" -ne 0 && "$rc" -ne 2 ]]; then
+    return "$rc"
+  fi
+
   /root/.acme.sh/acme.sh --install-cert \
     -d "$VLESS_DOMAIN" \
     --ecc \
     --cert-file /opt/xray-vps-setup/ssl/cert.crt \
     --key-file /opt/xray-vps-setup/ssl/key.key \
     --fullchain-file /opt/xray-vps-setup/ssl/fullchain.crt \
-    --reloadcmd "docker exec angie angie -s reload >/dev/null 2>&1 || true"
+    --reloadcmd "chmod 644 /opt/xray-vps-setup/ssl/fullchain.crt /opt/xray-vps-setup/ssl/cert.crt; chmod 600 /opt/xray-vps-setup/ssl/key.key; docker restart remnanode xray >/dev/null 2>&1 || true"
+
   local acme_conf="/root/.acme.sh/${VLESS_DOMAIN}_ecc/${VLESS_DOMAIN}.conf"
   if [[ -f "$acme_conf" ]]; then
     sed -i "s|^Le_Webroot=.*|Le_Webroot='/opt/xray-vps-setup/acme-webroot'|" "$acme_conf"
   fi
 }
 
-if [[ "$USE_IP_CERT" == "1" ]]; then
-  export -f issue_ip_cert
-  gum spin --show-error --spinner dot --title "Issuing Let's Encrypt shortlived IP certificate..." -- \
-    bash -c "issue_ip_cert"
-fi
+export -f issue_tls_cert
+gum spin --show-error --spinner dot --title "Issuing Let's Encrypt TLS certificate via acme.sh..." -- \
+  bash -c "issue_tls_cert"
 
 gum spin --show-error --spinner dot --title "Starting Docker containers..." -- \
   docker compose -f /opt/xray-vps-setup/docker-compose.yml up -d
@@ -581,6 +686,7 @@ if [[ "$INSTALL_MODE" == "remnawave" ]]; then
     docker compose -f /opt/xray-vps-setup/docker-compose.yml up -d --force-recreate remnanode remnawave-subscription-page
 
   VLESS_URI=$(echo "$BOOTSTRAP_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['vless_uri'])")
+  VLESS_TCP_URI=$(echo "$BOOTSTRAP_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['vless_tcp_uri'])")
   SUB_URL=$(echo "$BOOTSTRAP_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['subscription_url'])")
   NODE_JOIN_TOKEN=$(echo "$BOOTSTRAP_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['node_join_token'])")
 
@@ -599,10 +705,13 @@ if [[ "$INSTALL_MODE" == "remnawave" ]]; then
   gum style --foreground 42 --bold "Admin Subscription URL (Orion):"
   echo "$SUB_URL"
   echo ""
-  gum style --foreground 42 --bold "Admin VLESS XHTTP URI:"
+  gum style --foreground 42 --bold "Admin VLESS XHTTP TLS URI (port 443):"
   echo "$VLESS_URI"
   echo ""
-  gum style --foreground 42 --bold "Node Join Token (base64, paste when adding new nodes):"
+  gum style --foreground 42 --bold "Admin VLESS TCP TLS URI (port 443):"
+  echo "$VLESS_TCP_URI"
+  echo ""
+  gum style --foreground 42 --bold "Script Node Join Token (paste ONLY into vps-setup.sh on new nodes, NOT into RemnaNode SECRET_KEY):"
   echo "$NODE_JOIN_TOKEN"
   echo ""
 elif [[ "$INSTALL_MODE" == "remnawave-node" ]]; then
@@ -620,19 +729,23 @@ elif [[ "$INSTALL_MODE" == "remnawave-node" ]]; then
     "XHTTP Path: $VLESS_XHTTP_PATH"
 else
   VLESS_URI="vless://${XRAY_UUID}@${VLESS_DOMAIN}:443?type=xhttp&security=tls&path=${VLESS_XHTTP_PATH}&extra=%7B%22xmux%22%3A%7B%22maxConnections%22%3A4%7D%7D#admin"
+  VLESS_TCP_URI="vless://${XRAY_UUID}@${VLESS_DOMAIN}:443?type=tcp&security=tls#admin-tcp"
 
   clear 2>/dev/null || true
   gum style \
     --border rounded \
     --border-foreground 42 \
     --padding "1 2" \
-    "Xray VLESS XHTTP installed!" \
+    "Xray VLESS TCP TLS + XHTTP TLS (port 443) installed!" \
     "" \
     "UUID: $XRAY_UUID" \
     "XHTTP Path: $VLESS_XHTTP_PATH"
   echo ""
-  gum style --foreground 42 --bold "VLESS URI:"
+  gum style --foreground 42 --bold "VLESS XHTTP TLS URI:"
   echo "$VLESS_URI"
+  echo ""
+  gum style --foreground 42 --bold "VLESS TCP TLS URI:"
+  echo "$VLESS_TCP_URI"
   echo ""
 fi
 

@@ -173,14 +173,41 @@ def main():
         "log": {"loglevel": "info"},
         "inbounds": [
             {
+                "tag": "VLESS TCP TLS",
+                "port": 443,
+                "listen": "0.0.0.0",
+                "protocol": "vless",
+                "settings": {
+                    "clients": [],
+                    "decryption": "none",
+                    "flow": "",
+                    "fallbacks": [
+                        {"alpn": "h2", "dest": "127.0.0.1:8002", "xver": 1},
+                        {"dest": "127.0.0.1:8001", "xver": 1},
+                    ],
+                },
+                "sniffing": {"enabled": True, "routeOnly": True, "destOverride": ["http", "tls", "quic"]},
+                "streamSettings": {
+                    "network": "raw",
+                    "security": "tls",
+                    "tlsSettings": {
+                        "alpn": ["h2", "http/1.1"],
+                        "minVersion": "1.2",
+                        "certificates": [
+                            {"certificateFile": "/ssl/fullchain.crt", "keyFile": "/ssl/key.key"}
+                        ],
+                    },
+                },
+            },
+            {
                 "tag": "VLESS XHTTP",
                 "port": 4111,
                 "listen": "127.0.0.1",
                 "protocol": "vless",
                 "settings": {"clients": [], "decryption": "none"},
-                "sniffing": {"enabled": True, "routeOnly": True, "destOverride": ["http", "tls"]},
+                "sniffing": {"enabled": True, "routeOnly": True, "destOverride": ["http", "tls", "quic"]},
                 "streamSettings": {"network": "xhttp", "xhttpSettings": {"path": VLESS_XHTTP_PATH}},
-            }
+            },
         ],
         "outbounds": outbounds,
         "routing": {"rules": rules},
@@ -194,12 +221,15 @@ def main():
     )
     if status != 200:
         raise RuntimeError(f"Failed to update config profile ({status}): {cp}")
-    inbound_uuid = cp["response"]["inbounds"][0]["uuid"]
+    inbounds_by_tag = {i["tag"]: i["uuid"] for i in cp["response"]["inbounds"]}
+    tcp_inbound_uuid = inbounds_by_tag["VLESS TCP TLS"]
+    xhttp_inbound_uuid = inbounds_by_tag["VLESS XHTTP"]
+    all_inbound_uuids = [tcp_inbound_uuid, xhttp_inbound_uuid]
 
     status, sq = api(
         "PATCH",
         "/api/internal-squads",
-        {"uuid": squad_uuid, "inbounds": [inbound_uuid]},
+        {"uuid": squad_uuid, "inbounds": all_inbound_uuids},
         token=jwt,
     )
     if status != 200:
@@ -219,7 +249,7 @@ def main():
                 "port": NODE_PORT,
                 "configProfile": {
                     "activeConfigProfileUuid": profile_uuid,
-                    "activeInbounds": [inbound_uuid],
+                    "activeInbounds": all_inbound_uuids,
                 },
             },
             token=jwt,
@@ -239,14 +269,36 @@ def main():
             "POST",
             "/api/hosts",
             {
-                "inbound": {"configProfileUuid": profile_uuid, "configProfileInboundUuid": inbound_uuid},
-                "remark": "node-1",
+                "inbound": {"configProfileUuid": profile_uuid, "configProfileInboundUuid": xhttp_inbound_uuid},
+                "remark": "node-1 XHTTP",
                 "address": VLESS_DOMAIN,
                 "port": 443,
                 "sni": host_sni,
                 "path": VLESS_XHTTP_PATH,
                 "securityLayer": "TLS",
                 "xhttpExtraParams": {"xmux": {"maxConnections": 4}},
+            },
+            token=jwt,
+        )
+        api(
+            "POST",
+            "/api/hosts",
+            {
+                "inbound": {"configProfileUuid": profile_uuid, "configProfileInboundUuid": tcp_inbound_uuid},
+                "remark": "node-1 TCP",
+                "address": VLESS_DOMAIN,
+                "port": 443,
+                "sni": host_sni,
+                "securityLayer": "TLS",
+                "muxParams": {
+                    "smux": {
+                        "enabled": True,
+                        "protocol": "smux",
+                        "max-connections": 4,
+                        "min-streams": 4,
+                        "padding": True,
+                    }
+                },
             },
             token=jwt,
         )
@@ -266,6 +318,7 @@ def main():
         f"?type=xhttp&security=tls&path={VLESS_XHTTP_PATH}"
         f"&extra=%7B%22xmux%22%3A%7B%22maxConnections%22%3A4%7D%7D#admin"
     )
+    vless_tcp_uri = f"vless://{admin_vless_uuid}@{VLESS_DOMAIN}:443?type=tcp&security=tls#admin-tcp"
     node_join_token = base64.b64encode(
         json.dumps({"vless_uri": vless_uri, "api_token": api_token}, separators=(",", ":")).encode("utf-8")
     ).decode("ascii")
@@ -281,6 +334,7 @@ def main():
                 "admin_vless_uuid": admin_vless_uuid,
                 "vless_xhttp_path": VLESS_XHTTP_PATH,
                 "vless_uri": vless_uri,
+                "vless_tcp_uri": vless_tcp_uri,
                 "subscription_url": user_data.get("subscriptionUrl", ""),
             },
             indent=2,

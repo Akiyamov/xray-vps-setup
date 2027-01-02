@@ -28,6 +28,9 @@ services:
     environment:
       - NODE_PORT=2222
       - SECRET_KEY=${NODE_SECRET_KEY}
+    volumes:
+      - ./bin/xray:/usr/local/bin/xray:ro
+      - ./ssl:/ssl:ro
 
 volumes:
   angie-data:

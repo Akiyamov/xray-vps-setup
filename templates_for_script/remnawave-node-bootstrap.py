@@ -90,6 +90,12 @@ def main():
         raise RuntimeError(f"Failed to fetch admin user ({status}): {admin_user}")
     admin_xray_id = str(admin_user["response"]["id"])
 
+    try:
+        ipaddress.ip_address(PANEL_SERVER_HOST)
+        panel_sni = ""
+    except ValueError:
+        panel_sni = PANEL_SERVER_HOST
+
     outbounds = [
         {"tag": "DIRECT", "protocol": "freedom"},
         {"tag": "BLOCK", "protocol": "blackhole"},
@@ -97,18 +103,15 @@ def main():
             "tag": "PANEL",
             "protocol": "vless",
             "settings": {
-                "vnext": [
-                    {
-                        "address": PANEL_SERVER_HOST,
-                        "port": PANEL_SERVER_PORT,
-                        "users": [{"id": PANEL_VLESS_UUID, "encryption": "none"}],
-                    }
-                ]
+                "address": PANEL_SERVER_HOST,
+                "port": PANEL_SERVER_PORT,
+                "id": PANEL_VLESS_UUID,
+                "encryption": "none",
             },
             "streamSettings": {
                 "network": "xhttp",
                 "security": "tls",
-                "tlsSettings": {"serverName": PANEL_SERVER_HOST, "fingerprint": "chrome"},
+                "tlsSettings": {"serverName": panel_sni, "fingerprint": "chrome"},
                 "xhttpSettings": {"path": PANEL_XHTTP_PATH},
             },
         },
@@ -141,18 +144,47 @@ def main():
             }
         )
 
+    tcp_tag = f"VLESS TCP TLS {NODE_NAME}"
+    xhttp_tag = f"VLESS XHTTP {NODE_NAME}"
     xray_config = {
         "log": {"loglevel": "info"},
         "inbounds": [
             {
-                "tag": f"VLESS XHTTP {NODE_NAME}",
+                "tag": tcp_tag,
+                "port": 443,
+                "listen": "0.0.0.0",
+                "protocol": "vless",
+                "settings": {
+                    "clients": [],
+                    "decryption": "none",
+                    "flow": "",
+                    "fallbacks": [
+                        {"alpn": "h2", "dest": "127.0.0.1:8002", "xver": 1},
+                        {"dest": "127.0.0.1:8001", "xver": 1},
+                    ],
+                },
+                "sniffing": {"enabled": True, "routeOnly": True, "destOverride": ["http", "tls", "quic"]},
+                "streamSettings": {
+                    "network": "raw",
+                    "security": "tls",
+                    "tlsSettings": {
+                        "alpn": ["h2", "http/1.1"],
+                        "minVersion": "1.2",
+                        "certificates": [
+                            {"certificateFile": "/ssl/fullchain.crt", "keyFile": "/ssl/key.key"}
+                        ],
+                    },
+                },
+            },
+            {
+                "tag": xhttp_tag,
                 "port": 4111,
                 "listen": "127.0.0.1",
                 "protocol": "vless",
                 "settings": {"clients": [], "decryption": "none"},
-                "sniffing": {"enabled": True, "routeOnly": True, "destOverride": ["http", "tls"]},
+                "sniffing": {"enabled": True, "routeOnly": True, "destOverride": ["http", "tls", "quic"]},
                 "streamSettings": {"network": "xhttp", "xhttpSettings": {"path": VLESS_XHTTP_PATH}},
-            }
+            },
         ],
         "outbounds": outbounds,
         "routing": {"rules": rules},
@@ -174,14 +206,21 @@ def main():
         raise RuntimeError(f"Failed to create/update config profile ({status}): {cp}")
 
     profile_uuid = cp["response"]["uuid"]
-    inbound_uuid = cp["response"]["inbounds"][0]["uuid"]
+    inbounds_by_tag = {i["tag"]: i["uuid"] for i in cp["response"]["inbounds"]}
+    tcp_inbound_uuid = inbounds_by_tag[tcp_tag]
+    xhttp_inbound_uuid = inbounds_by_tag[xhttp_tag]
+    all_inbound_uuids = [tcp_inbound_uuid, xhttp_inbound_uuid]
 
     status, squads = api("GET", "/api/internal-squads")
     if status == 200 and squads["response"]["internalSquads"]:
         sq = squads["response"]["internalSquads"][0]
         sq_inbounds = [i["uuid"] for i in sq.get("inbounds", [])]
-        if inbound_uuid not in sq_inbounds:
-            sq_inbounds.append(inbound_uuid)
+        changed = False
+        for iu in all_inbound_uuids:
+            if iu not in sq_inbounds:
+                sq_inbounds.append(iu)
+                changed = True
+        if changed:
             api("PATCH", "/api/internal-squads", {"uuid": sq["uuid"], "inbounds": sq_inbounds})
 
     status, nodes = api("GET", "/api/nodes")
@@ -198,7 +237,7 @@ def main():
                 "port": NODE_PORT,
                 "configProfile": {
                     "activeConfigProfileUuid": profile_uuid,
-                    "activeInbounds": [inbound_uuid],
+                    "activeInbounds": all_inbound_uuids,
                 },
             },
         )
@@ -212,21 +251,49 @@ def main():
         host_sni = VLESS_DOMAIN
 
     status, hosts = api("GET", "/api/hosts")
-    if status == 200 and not any(h.get("address") == VLESS_DOMAIN for h in hosts["response"]):
-        api(
-            "POST",
-            "/api/hosts",
-            {
-                "inbound": {"configProfileUuid": profile_uuid, "configProfileInboundUuid": inbound_uuid},
-                "remark": NODE_NAME,
-                "address": VLESS_DOMAIN,
-                "port": 443,
-                "sni": host_sni,
-                "path": VLESS_XHTTP_PATH,
-                "securityLayer": "TLS",
-                "xhttpExtraParams": {"xmux": {"maxConnections": 4}},
-            },
-        )
+    if status == 200:
+        existing_host_inbounds = {
+            (h.get("inbound") or {}).get("configProfileInboundUuid")
+            for h in hosts["response"]
+            if h.get("address") == VLESS_DOMAIN
+        }
+        if xhttp_inbound_uuid not in existing_host_inbounds:
+            api(
+                "POST",
+                "/api/hosts",
+                {
+                    "inbound": {"configProfileUuid": profile_uuid, "configProfileInboundUuid": xhttp_inbound_uuid},
+                    "remark": f"{NODE_NAME} XHTTP",
+                    "address": VLESS_DOMAIN,
+                    "port": 443,
+                    "sni": host_sni,
+                    "path": VLESS_XHTTP_PATH,
+                    "securityLayer": "TLS",
+                    "xhttpExtraParams": {"xmux": {"maxConnections": 4}},
+                },
+            )
+        if tcp_inbound_uuid not in existing_host_inbounds:
+            api(
+                "POST",
+                "/api/hosts",
+                {
+                    "inbound": {"configProfileUuid": profile_uuid, "configProfileInboundUuid": tcp_inbound_uuid},
+                    "remark": f"{NODE_NAME} TCP",
+                    "address": VLESS_DOMAIN,
+                    "port": 443,
+                    "sni": host_sni,
+                    "securityLayer": "TLS",
+                    "muxParams": {
+                        "smux": {
+                            "enabled": True,
+                            "protocol": "smux",
+                            "max-connections": 4,
+                            "min-streams": 4,
+                            "padding": True,
+                        }
+                    },
+                },
+            )
 
     print(
         json.dumps(

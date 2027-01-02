@@ -2,18 +2,10 @@
   "tag": "default",
   "protocol": "vless",
   "settings": {
-    "vnext": [
-      {
-        "address": "$VLESS_DOMAIN",
-        "port": 443,
-        "users": [
-          {
-            "id": "$XRAY_UUID",
-            "encryption": "none"
-          }
-        ]
-      }
-    ]
+    "address": "$VLESS_DOMAIN",
+    "port": 443,
+    "id": "$XRAY_UUID",
+    "encryption": "none"
   },
   "streamSettings": {
     "network": "xhttp",

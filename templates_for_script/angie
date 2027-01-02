@@ -12,19 +12,12 @@ http {
     log_format main '[$time_local] $remote_addr "$http_referer" "$http_user_agent"';
     access_log /var/lib/angie/access.log main;
 
-    log_format handle '[$time_local] $remote_addr curve=$ssl_curve proto=$ssl_protocol sni=$ssl_server_name ua="$http_user_agent"';
+    log_format handle '[$time_local] $remote_addr proto=$server_protocol host=$host ua="$http_user_agent"';
 
     map $http_upgrade $connection_upgrade {
         default upgrade;
         ""      close;
     }
-
-    resolver 1.1.1.1;
-
-    acme_client vless https://acme-v02.api.letsencrypt.org/directory;
-
-    # disable mlkem768: only classic groups, broad client compatibility
-    ssl_ecdh_curve X25519:P-256:P-384;
 
     server {
         listen 80;
@@ -37,39 +30,13 @@ http {
         }
     }
 
+    # HTTP/1.1 fallback from Xray on 443 (TLS already terminated by Xray)
     server {
-        listen                  443 ssl default_server;
-        listen                  [::]:443 ssl default_server;
+        listen                  127.0.0.1:8001 proxy_protocol default_server;
 
-        ssl_reject_handshake    on;
+        set_real_ip_from        127.0.0.1;
+        real_ip_header          proxy_protocol;
 
-        ssl_protocols           TLSv1.2 TLSv1.3;
-
-        ssl_session_timeout     1h;
-        ssl_session_cache       shared:SSL:10m;
-    }
-
-    server {
-        listen                  443 ssl;
-        listen                  [::]:443 ssl;
-        http2                   on;
-
-        server_name             $VLESS_DOMAIN;
-
-        acme vless;
-        ssl_certificate $acme_cert_vless;
-        ssl_certificate_key $acme_cert_key_vless;
-
-        ssl_protocols              TLSv1.2 TLSv1.3;
-        ssl_ciphers                ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-CHACHA20-POLY1305;
-        ssl_prefer_server_ciphers  on;
-
-        ssl_stapling               on;
-        ssl_stapling_verify        on;
-        resolver                   1.1.1.1 valid=60s;
-        resolver_timeout           2s;
-
-        # xhttp transport: terminate TLS here, pass plain HTTP to the xray inbound
         location $VLESS_XHTTP_PATH {
             access_log /var/lib/angie/handle.log handle;
 
@@ -89,7 +56,40 @@ http {
             proxy_send_timeout       300s;
         }
 
-        # camouflage: unique generated static site
+        location / {
+            root /usr/share/angie/html;
+            index index.html;
+            try_files $uri $uri/ =404;
+        }
+    }
+
+    # HTTP/2 (h2c) fallback from Xray on 443 (TLS already terminated by Xray)
+    server {
+        listen                  127.0.0.1:8002 proxy_protocol default_server;
+        http2                   on;
+
+        set_real_ip_from        127.0.0.1;
+        real_ip_header          proxy_protocol;
+
+        location $VLESS_XHTTP_PATH {
+            access_log /var/lib/angie/handle.log handle;
+
+            proxy_pass               http://$VLESS_XHTTP_UPSTREAM;
+            proxy_http_version       1.1;
+
+            proxy_set_header         Host              $host;
+            proxy_set_header         X-Real-IP         $remote_addr;
+            proxy_set_header         Upgrade           $http_upgrade;
+            proxy_set_header         Connection        $connection_upgrade;
+
+            proxy_buffering          off;
+            proxy_request_buffering  off;
+            proxy_cache              off;
+
+            proxy_read_timeout       300s;
+            proxy_send_timeout       300s;
+        }
+
         location / {
             root /usr/share/angie/html;
             index index.html;

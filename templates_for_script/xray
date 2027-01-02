@@ -4,6 +4,58 @@
   },
   "inbounds": [
     {
+      "tag": "VLESS TCP TLS",
+      "port": 443,
+      "listen": "0.0.0.0",
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "$XRAY_UUID",
+            "email": "admin"
+          }
+        ],
+        "decryption": "none",
+        "fallbacks": [
+          {
+            "alpn": "h2",
+            "dest": "127.0.0.1:8002",
+            "xver": 1
+          },
+          {
+            "dest": "127.0.0.1:8001",
+            "xver": 1
+          }
+        ]
+      },
+      "sniffing": {
+        "enabled": true,
+        "routeOnly": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ]
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "tls",
+        "tlsSettings": {
+          "alpn": [
+            "h2",
+            "http/1.1"
+          ],
+          "minVersion": "1.2",
+          "certificates": [
+            {
+              "certificateFile": "/ssl/fullchain.crt",
+              "keyFile": "/ssl/key.key"
+            }
+          ]
+        }
+      }
+    },
+    {
       "tag": "VLESS XHTTP",
       "port": 4111,
       "listen": "127.0.0.1",
@@ -22,7 +74,8 @@
         "routeOnly": true,
         "destOverride": [
           "http",
-          "tls"
+          "tls",
+          "quic"
         ]
       },
       "streamSettings": {
